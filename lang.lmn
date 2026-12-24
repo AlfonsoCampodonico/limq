@@ -1,0 +1,746 @@
+// The text of a filter to its syntax tree: jq's grammar.
+use value
+
+pub enum Ast {
+    Me,
+    // `..`
+    Down,
+    Const(value.V),
+    // `"a\(f)b"`: the text and the filters in it in turn, and a format or ""
+    Text(Str, List[Ast]),
+    Index(Ast, Ast),
+    Cut(Ast, Option[Ast], Option[Ast]),
+    Each(Ast),
+    Pipe(Ast, Ast),
+    Comma(Ast, Ast),
+    Neg(Ast),
+    List(Option[Ast]),
+    Object(List[(Ast, Ast)]),
+    Op(Str, Ast, Ast),
+    If(Ast, Ast, Option[Ast]),
+    Try(Ast, Option[Ast]),
+    Reduce(Ast, List[Pat], Ast, Ast),
+    Foreach(Ast, List[Pat], Ast, Ast, Option[Ast]),
+    As(Ast, List[Pat], Ast),
+    Def(Fun, Ast),
+    Call(Str, List[Ast]),
+    Var(Str),
+    Format(Str),
+    Label(Str, Ast),
+    Break(Str),
+}
+
+pub enum Pat {
+    Name(Str),
+    Items(List[Pat]),
+    // the key, the variable it is bound to or "", and what its value is
+    Members(List[(Ast, Str, Option[Pat])]),
+}
+
+pub struct Fun {
+    pub name: Str,
+    // `$x` for one that is a value
+    pub params: List[Str],
+    pub body: Ast,
+}
+
+struct Parser {
+    s: Str,
+    b: Bytes,
+    at: Int,
+    // the token at hand: its kind, text and where it starts
+    kind: Kind,
+    text: Str,
+    from: Int,
+    wrong: Str,
+    deep: Int,
+}
+
+enum Kind {
+    End,
+    Number,
+    Quote,
+    Word,
+    Field,
+    Dollar,
+    Form,
+    Sign,
+}
+
+// `import "path" as name \{meta\};` and its kin at the start of a filter.
+pub struct Import {
+    pub path: Str,
+    // "" for `include`; `$name` for data
+    pub name: Str,
+    pub meta: value.V,
+}
+
+pub struct Module {
+    // what `module` says, null without it
+    pub meta: value.V,
+    pub imports: List[Import],
+    pub defs: List[Fun],
+}
+
+fn constant(a: Ast) -> Option[value.V] {
+    match a {
+        Const(v) => Some(v),
+        Neg(a) => constant(a).map(value.negated),
+        Call("true", []) => Some(value.Bool(true)),
+        Call("false", []) => Some(value.Bool(false)),
+        Call("null", []) => Some(value.Null),
+        List(None) => Some(value.Arr([])),
+        List(Some(a)) => {
+            let mut xs: List[value.V] = []
+            let mut a = a
+            let mut last: List[value.V] = []
+            while let Comma(b, c) = a {
+                last.push(constant(c)?)
+                a = b
+            }
+            xs.push(constant(a)?)
+            Some(value.Arr(xs + last.reverse()))
+        },
+        Object(ms) => {
+            let mut o = value.Obj([])
+            for (k, v) in ms {
+                let Const(Str(s)) = k else { return None }
+                o.set(s, constant(v)?)
+            }
+            Some(o)
+        },
+        _ => None,
+    }
+}
+
+fn meta(mut self: Parser, what: Str) -> value.V {
+    let Some(v) = constant(self.postfix()) else {
+        self.fail("{what} metadata must be constant")
+        return value.Null
+    }
+    if !value.is_object(v) { self.fail("{what} metadata must be an object") }
+    v
+}
+
+fn header(mut self: Parser) -> Module {
+    let mut m = Module { meta: value.Null, imports: [], defs: [] }
+    if self.eat("module") {
+        m.meta = self.meta("Module")
+        self.need(";")
+    }
+    while self.wrong == "" && (self.word("import") || self.word("include")) {
+        let whole = self.word("import")
+        self.step()
+        let path = if self.kind == Quote { self.string("") } else { self.bad("expected a path in quotes, found {self.shown()}") }
+        let Const(Str(path)) = path else {
+            self.fail("Import path must be constant")
+            return m
+        }
+        let mut name = ""
+        if whole {
+            self.need("as")
+            if self.kind == Dollar {
+                name = "$" + self.text
+                self.step()
+            } else { name = self.name() }
+        }
+        let meta = if self.sign(";") { value.Null } else { self.meta("Module") }
+        self.need(";")
+        m.imports.push(Import { path, name, meta })
+    }
+    m
+}
+
+fn parser(s: Str) -> Parser {
+    let mut p = Parser { s, b: (s + "\0\0\0\0").to_bytes(), at: 0, kind: End, text: "", from: 0, wrong: "", deep: 0 }
+    p.step()
+    p
+}
+
+// A whole filter: what it imports, and it.
+pub fn program(s: Str) -> Result[(Module, Ast), Str] {
+    let mut p = parser(s)
+    let m = p.header()
+    let mut a = Me
+    if p.word("def") {
+        // definitions alone are a filter too
+        a = p.pipes()
+    } else if p.kind != End { a = p.pipe() }
+    if p.wrong == "" && p.kind != End { p.fail("unexpected {p.shown()}") }
+    if p.wrong != "" { return Err(p.wrong) }
+    Ok((m, a))
+}
+
+pub fn library(s: Str) -> Result[Module, Str] {
+    let mut p = parser(s)
+    let mut m = p.header()
+    while p.word("def") { m.defs.push(p.definition()) }
+    if p.wrong == "" && p.kind != End { p.fail("library should only have function definitions, not a main expression, but has {p.shown()}") }
+    if p.wrong != "" { return Err(p.wrong) }
+    Ok(m)
+}
+
+pub fn parse(s: Str) -> Result[Ast, Str] {
+    let mut p = Parser { s, b: (s + "\0\0\0\0").to_bytes(), at: 0, kind: End, text: "", from: 0, wrong: "", deep: 0 }
+    p.step()
+    let a = if p.kind == End { Me } else { p.pipe() }
+    if p.wrong == "" && p.kind != End { p.fail("unexpected {p.shown()}") }
+    if p.wrong != "" { return Err(p.wrong) }
+    Ok(a)
+}
+
+// The definitions in `s`, which has nothing after them.
+pub fn definitions(s: Str) -> Result[List[Fun], Str] {
+    let mut a = parse(s + " .")?
+    let mut out: List[Fun] = []
+    while let Def(f, rest) = a {
+        out.push(f)
+        a = rest
+    }
+    Ok(out)
+}
+
+fn shown(self: Parser) -> Str {
+    match self.kind {
+        End => "end of the filter",
+        Quote => "a string",
+        Field => "`.{self.text}`",
+        Dollar => "`${self.text}`",
+        Form => "`@{self.text}`",
+        _ => "`{self.text}`",
+    }
+}
+
+fn bad(mut self: Parser, what: Str) -> Ast {
+    self.fail(what)
+    Me
+}
+
+fn fail(mut self: Parser, what: Str) {
+    if self.wrong == "" {
+        let before = self.s.slice(0, self.from)
+        let line = before.split("\n").len()
+        let col = self.from - (before.last_index_of("\n") ?? -1)
+        self.wrong = "{what} at line {line}, column {col}"
+        self.kind = End
+        self.at = self.s.len()
+    }
+}
+
+fn word_byte(c: Int) -> Bool { c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+fn step(mut self: Parser) {
+    if self.wrong != "" { return }
+    let end = self.s.len()
+    let mut i = self.at
+    while i < end {
+        let c = self.b[i]
+        if c == 35 {
+            while i < end && self.b[i] != 10 { i = i + 1 }
+        } else if c == 32 || c == 10 || c == 9 || c == 13 { i = i + 1 } else { break }
+    }
+    self.from = i
+    if i >= end {
+        self.kind = End
+        self.text = ""
+        self.at = i
+        return
+    }
+    let c = self.b[i]
+    let d = self.b[i + 1]
+    if c == 34 {
+        self.kind = Quote
+        self.at = i + 1
+        return
+    }
+    if digit(c) || (c == 46 && digit(d)) {
+        while digit(self.b[i]) { i = i + 1 }
+        if self.b[i] == 46 {
+            i = i + 1
+            while digit(self.b[i]) { i = i + 1 }
+        }
+        if self.b[i] | 32 == 101 {
+            let mut j = i + 1
+            if self.b[j] == 43 || self.b[j] == 45 { j = j + 1 }
+            if digit(self.b[j]) {
+                while digit(self.b[j]) { j = j + 1 }
+                i = j
+            }
+        }
+        self.kind = Number
+    } else if c == 46 && word_byte(d) {
+        i = i + 1
+        while word_byte(self.b[i]) { i = i + 1 }
+        self.kind = Field
+        self.from = self.from + 1
+    } else if (c == 36 || c == 64) && word_byte(d) {
+        i = i + 1
+        while word_byte(self.b[i]) || (self.b[i] == 58 && self.b[i + 1] == 58) {
+            i = i + (if self.b[i] == 58 { 2 } else { 1 })
+        }
+        self.kind = if c == 36 { Dollar } else { Form }
+        self.from = self.from + 1
+    } else if word_byte(c) {
+        while word_byte(self.b[i]) || (self.b[i] == 58 && self.b[i + 1] == 58 && word_byte(self.b[i + 2])) {
+            i = i + (if self.b[i] == 58 { 2 } else { 1 })
+        }
+        self.kind = Word
+    } else {
+        self.kind = Sign
+        let three = self.s.slice(i, i + 3)
+        let two = self.s.slice(i, i + 2)
+        i = i + (if three == "?//" && self.s.slice(i, i + 4) != "?//=" || three == "//=" { 3 } else if ["|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//", ".."].contains(two) { 2 } else { 1 })
+    }
+    self.text = self.s.slice(self.from, i)
+    self.at = i
+    if self.kind == Field || self.kind == Dollar || self.kind == Form { self.from = self.from - 1 }
+}
+
+fn sign(self: Parser, s: Str) -> Bool { self.kind == Sign && self.text == s }
+
+fn word(self: Parser, s: Str) -> Bool { self.kind == Word && self.text == s }
+
+fn eat(mut self: Parser, s: Str) -> Bool {
+    if self.sign(s) || self.word(s) {
+        self.step()
+        return true
+    }
+    false
+}
+
+fn need(mut self: Parser, s: Str) {
+    if !self.eat(s) { self.fail("expected `{s}`, found {self.shown()}") }
+}
+
+fn pipe(mut self: Parser) -> Ast {
+    self.deep = self.deep + 1
+    if self.deep > 5000 { return self.bad("nested too deep") }
+    let a = self.pipes()
+    self.deep = self.deep - 1
+    a
+}
+
+fn pipes(mut self: Parser) -> Ast {
+    if self.word("def") {
+        let f = self.definition()
+        if self.kind == End { return Def(f, Me) }
+        return Def(f, self.pipe())
+    }
+    let mut a = self.bound()
+    while self.eat(",") { a = Comma(a, self.bound()) }
+    if self.eat("|") { return Pipe(a, self.pipe()) }
+    a
+}
+
+// What a comma is between: `f as $x | g` goes on to the end of the pipe.
+fn bound(mut self: Parser) -> Ast {
+    let a = self.binary(2)
+    if !self.eat("as") { return a }
+    let ps = self.patterns()
+    self.need("|")
+    As(a, ps, self.pipe())
+}
+
+fn definition(mut self: Parser) -> Fun {
+    self.need("def")
+    let name = self.name()
+    let mut params: List[Str] = []
+    if self.eat("(") {
+        while true {
+            if self.kind == Dollar {
+                params.push("$" + self.text)
+                self.step()
+            } else { params.push(self.name()) }
+            if !self.eat(";") { break }
+        }
+        self.need(")")
+    }
+    self.need(":")
+    let body = self.pipe()
+    self.need(";")
+    Fun { name, params, body }
+}
+
+fn name(mut self: Parser) -> Str {
+    let s = self.text
+    if self.kind != Word { self.fail("expected a name, found {self.shown()}") } else { self.step() }
+    s
+}
+
+// How tight an operator binds, and whether it is `<` to its left, `>` to
+// its right or `=` to neither side.
+fn power(self: Parser) -> (Int, Str) {
+    if self.kind == Word {
+        return if self.text == "or" { (4, "<") } else if self.text == "and" { (5, "<") } else { (0, "") }
+    }
+    if self.kind != Sign { return (0, "") }
+    match self.text {
+        "//" => (2, ">"),
+        "=" | "|=" | "+=" | "-=" | "*=" | "/=" | "%=" | "//=" => (3, "="),
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => (6, "="),
+        "+" | "-" => (7, "<"),
+        "*" | "/" | "%" => (8, "<"),
+        _ => (0, ""),
+    }
+}
+
+fn binary(mut self: Parser, least: Int) -> Ast {
+    let mut a = self.postfix()
+    while true {
+        let (n, side) = self.power()
+        if n == 0 || n < least { return a }
+        let op = self.text
+        self.step()
+        let b = self.binary(if side == ">" { n } else { n + 1 })
+        a = Op(op, a, b)
+        if side == "=" && self.power().0 == n { return self.bad("`{self.text}` needs parentheses around what is before it") }
+    }
+    a
+}
+
+fn postfix(mut self: Parser) -> Ast {
+    if self.eat("-") { return Neg(self.postfix()) }
+    if self.word("def") { return self.pipe() }
+    let mut a = self.term()
+    while self.wrong == "" {
+        if self.kind == Field {
+            a = Index(a, Const(value.Str(self.text)))
+            self.step()
+        } else if self.sign(".") {
+            self.step()
+            if self.kind == Quote { a = Index(a, self.string("")) } else if self.sign("[") { a = self.bracket(a) } else { return self.bad("expected a key after `.`, found {self.shown()}") }
+        } else if self.sign("[") { a = self.bracket(a) } else if self.eat("?") { a = Try(a, None) } else { break }
+    }
+    a
+}
+
+fn bracket(mut self: Parser, a: Ast) -> Ast {
+    self.need("[")
+    if self.eat("]") { return Each(a) }
+    if self.eat(":") {
+        let hi = self.pipe()
+        self.need("]")
+        return Cut(a, None, Some(hi))
+    }
+    let lo = self.pipe()
+    if self.eat(":") {
+        if self.eat("]") { return Cut(a, Some(lo), None) }
+        let hi = self.pipe()
+        self.need("]")
+        return Cut(a, Some(lo), Some(hi))
+    }
+    self.need("]")
+    Index(a, lo)
+}
+
+fn patterns(mut self: Parser) -> List[Pat] {
+    let mut ps = [self.pattern()]
+    while self.eat("?//") { ps.push(self.pattern()) }
+    ps
+}
+
+fn pattern(mut self: Parser) -> Pat {
+    if self.kind == Dollar {
+        let s = self.text
+        self.step()
+        return Name(s)
+    }
+    if self.eat("[") {
+        let mut ps = [self.pattern()]
+        while self.eat(",") { ps.push(self.pattern()) }
+        self.need("]")
+        return Items(ps)
+    }
+    if !self.eat("\{") {
+        self.fail("expected a pattern, found {self.shown()}")
+        return Name("")
+    }
+    let mut ms: List[(Ast, Str, Option[Pat])] = []
+    while self.wrong == "" {
+        let mut bound = ""
+        let key = if self.kind == Dollar {
+            bound = self.text
+            self.step()
+            Const(value.Str(bound))
+        } else if self.kind == Word {
+            Const(value.Str(self.name()))
+        } else if self.kind == Quote { self.string("") } else {
+            self.need("(")
+            let k = self.pipe()
+            self.need(")")
+            self.keyed(k)
+        }
+        let inside = if self.eat(":") { Some(self.pattern()) } else {
+            if bound == "" { self.fail("expected `:` in a pattern, found {self.shown()}") }
+            None
+        }
+        ms.push((key, bound, inside))
+        if !self.eat(",") { break }
+    }
+    self.need("\}")
+    Members(ms)
+}
+
+fn term(mut self: Parser) -> Ast {
+    let text = self.text
+    match self.kind {
+        End => { return self.bad("unexpected end of the filter") },
+        Number => {
+            self.step()
+            return Const(value.literal(text))
+        },
+        Quote => { return self.string("") },
+        Field => {
+            self.step()
+            return Index(Me, Const(value.Str(text)))
+        },
+        Dollar => {
+            let line = self.s.slice(0, self.from).split("\n").len()
+            self.step()
+            if text == "__loc__" {
+                return Const(value.Obj([value.F { k: "file", v: value.Str("<top-level>") }, value.F { k: "line", v: value.Int(line) }]))
+            }
+            return Var(text)
+        },
+        Form => {
+            self.step()
+            if self.kind == Quote { return self.string(text) }
+            return Format(text)
+        },
+        Sign => {},
+        Word => { return self.phrase(text) },
+    }
+    if text == "." {
+        self.step()
+        if self.kind == Quote { return Index(Me, self.string("")) }
+        return Me
+    }
+    if text == ".." {
+        self.step()
+        return Down
+    }
+    if self.eat("(") {
+        let a = self.pipe()
+        self.need(")")
+        return a
+    }
+    if self.eat("[") {
+        if self.eat("]") { return List(None) }
+        let a = self.pipe()
+        self.need("]")
+        return List(Some(a))
+    }
+    if self.eat("\{") { return self.object() }
+    self.bad("unexpected {self.shown()}")
+}
+
+fn phrase(mut self: Parser, text: Str) -> Ast {
+    self.step()
+    match text {
+        "if" => self.branches(),
+        "try" => {
+            // a term each, with what follows it: `try a // b` is `(try a) // b`
+            let a = self.postfix()
+            Try(a, if self.eat("catch") { Some(self.postfix()) } else { None })
+        },
+        "reduce" => {
+            let a = self.binary(2)
+            self.need("as")
+            let ps = self.patterns()
+            self.need("(")
+            let start = self.pipe()
+            self.need(";")
+            let turn = self.pipe()
+            self.need(")")
+            Reduce(a, ps, start, turn)
+        },
+        "foreach" => {
+            let a = self.binary(2)
+            self.need("as")
+            let ps = self.patterns()
+            self.need("(")
+            let start = self.pipe()
+            self.need(";")
+            let turn = self.pipe()
+            let shown = if self.eat(";") { Some(self.pipe()) } else { None }
+            self.need(")")
+            Foreach(a, ps, start, turn, shown)
+        },
+        "label" => {
+            let name = self.text
+            if self.kind != Dollar { return self.bad("expected a label like `$out`") }
+            self.step()
+            self.need("|")
+            Label(name, self.pipe())
+        },
+        "break" => {
+            let name = self.text
+            if self.kind != Dollar { return self.bad("break requires a label to break to") }
+            self.step()
+            Break(name)
+        },
+        "then" | "elif" | "else" | "end" | "as" | "and" | "or" | "catch" | "import" | "include" | "module" => self.bad("unexpected `{text}`"),
+        _ => {
+            let mut args: List[Ast] = []
+            if self.eat("(") {
+                args.push(self.pipe())
+                while self.eat(";") { args.push(self.pipe()) }
+                self.need(")")
+            }
+            Call(text, args)
+        },
+    }
+}
+
+// Refuses a key that can only be wrong.
+fn keyed(mut self: Parser, k: Ast) -> Ast {
+    match k {
+        Const(Str(_)) => {},
+        Const(v) => { self.fail("Cannot use {value.type_name(v)} ({value.brief(v)}) as object key") },
+        Call(s, []) if s == "true" || s == "false" => { self.fail("Cannot use boolean ({s}) as object key") },
+        Call("null", []) => { self.fail("Cannot use null (null) as object key") },
+        List(None) => { self.fail("Cannot use array ([]) as object key") },
+        List(Some(Const(v))) => { self.fail("Cannot use array ([{value.brief(v)}]) as object key") },
+        _ => {},
+    }
+    k
+}
+
+fn branches(mut self: Parser) -> Ast {
+    let c = self.pipe()
+    self.need("then")
+    let a = self.pipe()
+    if self.eat("elif") { return If(c, a, Some(self.branches())) }
+    let b = if self.eat("else") { Some(self.pipe()) } else { None }
+    self.need("end")
+    If(c, a, b)
+}
+
+fn object(mut self: Parser) -> Ast {
+    let mut ms: List[(Ast, Ast)] = []
+    if self.eat("\}") { return Object(ms) }
+    while self.wrong == "" {
+        let text = self.text
+        let kind = self.kind
+        let mut short: Option[Ast] = None
+        let key = if kind == Dollar {
+            self.step()
+            short = Some(if text == "__loc__" { Const(value.Obj([value.F { k: "file", v: value.Str("<top-level>") }, value.F { k: "line", v: value.Int(1) }])) } else { Var(text) })
+            Const(value.Str(text))
+        } else if kind == Word {
+            self.step()
+            short = Some(Index(Me, Const(value.Str(text))))
+            Const(value.Str(text))
+        } else if kind == Number {
+            self.step()
+            Const(value.literal(text))
+        } else if kind == Quote || kind == Form {
+            let mut form = ""
+            if kind == Form {
+                form = text
+                self.step()
+            }
+            let k = if self.kind == Quote { self.string(form) } else { Format(form) }
+            short = Some(Index(Me, k))
+            k
+        } else {
+            self.need("(")
+            let k = self.pipe()
+            self.need(")")
+            self.keyed(k)
+        }
+        if self.eat(":") {
+            let key = if kind == Dollar { short ?? key } else { key }
+            // what binds tighter than `,`, and pipes of it
+            let mut v = self.member()
+            while self.eat("|") { v = Pipe(v, self.member()) }
+            ms.push((key, v))
+        } else if let Some(v) = short { ms.push((key, v)) } else { self.fail("expected `:` after a key, found {self.shown()}") }
+        if !self.eat(",") { break }
+        if self.sign("\}") { break }
+    }
+    self.need("\}")
+    Object(ms)
+}
+
+fn member(mut self: Parser) -> Ast { self.binary(2) }
+
+// The string whose text starts at `at`.
+fn string(mut self: Parser, form: Str) -> Ast {
+    let mut parts: List[Ast] = []
+    let mut o = bytes([])
+    let mut i = self.at
+    while true {
+        if i >= self.s.len() {
+            self.from = self.at - 1
+            return self.bad("a string that is not closed")
+        }
+        let c = self.b[i]
+        if c == 34 { break }
+        if c != 92 {
+            o.push(c)
+            i = i + 1
+            continue
+        }
+        let e = self.b[i + 1]
+        i = i + 2
+        if e == 40 {
+            parts.push(Const(value.Str(o.to_str())))
+            o = bytes([])
+            self.at = i
+            self.step()
+            parts.push(self.pipe())
+            if !self.sign(")") { return self.bad("expected `)` in a string, found {self.shown()}") }
+            i = self.at
+        } else if e == 117 {
+            let mut n = hex(self.s, i)
+            i = i + 4
+            if n >= 0xd800 && n < 0xdc00 && self.b[i] == 92 && self.b[i + 1] == 117 {
+                let m = hex(self.s, i + 2)
+                if m >= 0xdc00 && m < 0xe000 {
+                    n = 0x10000 + ((n - 0xd800) << 10) + m - 0xdc00
+                    i = i + 6
+                }
+            }
+            if n < 0 {
+                self.from = i - 6
+                return self.bad("a wrong \\u escape")
+            }
+            o.push_all(n.to_char().to_bytes())
+        } else {
+            let x = "nrtbf\"\\/".index_of(self.s.slice(i - 1, i)) ?? -1
+            if x < 0 || i > self.s.len() {
+                self.from = i - 2
+                return self.bad("an escape that strings do not have")
+            }
+            o.push([10, 13, 9, 8, 12, 34, 92, 47][x])
+        }
+    }
+    self.at = i + 1
+    self.step()
+    if parts.is_empty() { return Const(value.Str(o.to_str())) }
+    parts.push(Const(value.Str(o.to_str())))
+    Text(form, parts)
+}
+
+fn hex(s: Str, i: Int) -> Int {
+    let mut n = 0
+    let b = s.slice(i, i + 4).to_bytes()
+    if b.len() < 4 { return -1 }
+    for c in b.to_list() {
+        let d = if digit(c) { c - 48 } else if c | 32 >= 97 && c | 32 <= 102 { (c | 32) - 87 } else { return -1 }
+        n = n * 16 + d
+    }
+    n
+}
+
+test "the grammar" {
+    for s in [".a.b[0]?", "1 + 2 * 3 - -4", "def f(g; $x): g | $x; f(.a; 1)", "reduce .[] as [$a, \{b: $c, $d\}] (0; . + $a)", "\"a\\(1 + 2)b\"", ". as \{a: $x\} ?// [$x] | $x", "try error(\"x\") catch .", "if . then 1 elif 2 then 3 else 4 end", "\{a, \"b\": 1 | 2, (.c): 3, $x, @base64 \"x\": 1\}", ".[1:2], .[:3], .[4:]", "label $f | 1, break $f", ".a = 1 | .b |= . + 1", "1 as $x | 2 as $y | [$x, $y]", ".[] as [$a] | $a", "..|.a?", "[.[] | select(.a == 1 and .b != null or false)]"] {
+        assert(parse(s).is_ok())
+    }
+    for s in ["1 +", "(1", "\{a:\}", "if 1 then 2", "1 == 2 == 3", "\"abc", ".a..b"] {
+        assert(parse(s).is_err())
+    }
+}

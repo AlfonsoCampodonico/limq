@@ -1,0 +1,1466 @@
+// Runs a plan. A step that gives one value is a plain call, `one`. One that
+// may give several hands each to a function, `each`, so nothing is stored
+// that a later step does not ask for.
+use feed
+use lib
+use out
+use plan
+use rx
+use value
+
+// What the running filter changes.
+pub struct Machine {
+    // 0: go on. 1: an error, `err`. 2: a `break` to `label`. 3: an error
+    // that a `try` it passes through must not stop. 4: halt
+    pub stop: Int,
+    pub err: value.V,
+    label: Int,
+    labels: Int,
+    // how many `try`s it is still to pass
+    passed: Int,
+    // what filters around the one that runs have gathered so far
+    lists: List[List[value.V]],
+    counts: List[Int],
+    // an update that gave nothing: its place goes
+    gone: Bool,
+    pub feed: feed.Feed,
+    pub lib: lib.Lib,
+    pub code: Int,
+    pub to: out.Out,
+    // whether a text goes out as it is, and what ends each value
+    pub raw: Bool,
+    pub end: Str,
+    pub yaml: Bool,
+    pub seq: Bool,
+    // the patterns met so far, by their flags and text
+    patterns: Map[Str, rx.Regex],
+    pub shown: Int,
+    // the document at hand, and the last one that gave something
+    pub doc: Int,
+    pub told: Int,
+    pub last: value.V,
+}
+
+// The variables and arguments in reach, nearest first.
+pub enum Scope {
+    End,
+    Val(value.V, Scope),
+    Fil(plan.Op, Scope, Scope),
+}
+
+// The way to a value, last step first.
+pub enum Path {
+    Start,
+    Then(value.V, Path),
+    // no way: the value was made
+    Off,
+}
+
+pub fn machine(feed: feed.Feed, lib: lib.Lib, to: out.Out) -> Machine {
+    Machine { stop: 0, err: value.Null, label: 0, labels: 0, passed: 0, lists: [], counts: [], gone: false, feed, lib, code: 0, to, raw: false, end: "\n", yaml: false, seq: false, patterns: map(), shown: 0, doc: 0, told: 0, last: value.Null }
+}
+
+pub fn fail(mut m: Machine, what: Str) -> value.V {
+    m.stop = 1
+    m.err = value.Str(what)
+    value.Null
+}
+
+fn bad(mut m: Machine, what: Str) {
+    m.stop = 1
+    m.err = value.Str(what)
+}
+
+fn var(env: Scope, d: Int) -> value.V {
+    match env {
+        Val(v, up) => if d == 0 { v } else { var(up, d - 1) },
+        Fil(_, _, up) => if d == 0 { value.Null } else { var(up, d - 1) },
+        End => value.Null,
+    }
+}
+
+fn skip(env: Scope, n: Int) -> Scope {
+    if n < 0 { return End }
+    let mut e = env
+    for _ in 0..<n {
+        e = match e {
+            Val(_, up) => up,
+            Fil(_, _, up) => up,
+            End => End,
+        }
+    }
+    e
+}
+
+// The argument `d` places out: the filter, and where it runs.
+fn arg(env: Scope, d: Int) -> (plan.Op, Scope) {
+    match skip(env, d) {
+        Fil(op, at, _) => (op, at),
+        _ => (plan.const(value.Null), End),
+    }
+}
+
+fn enter(id: Int, out: Int, args: List[plan.Op], env: Scope) -> Scope {
+    let mut e = skip(env, out)
+    for a in args {
+        // an argument passed on is what it stands for, not one more step
+        match a.e {
+            Arg(d) => {
+                let (op, at) = arg(env, d)
+                e = Fil(op, at, e)
+            },
+            _ => { e = Fil(a, env, e) },
+        }
+    }
+    e
+}
+
+fn key(v: value.V, name: Str, needle: Int, mut m: Machine) -> value.V {
+    match v {
+        Null => value.Null,
+        Obj(_) | Big(_) => value.get(v, name, needle),
+        Raw(_, _) if value.is_object(v) => value.get(v, name, needle),
+        _ => fail(mut m, lib.no_index(v, name)),
+    }
+}
+
+// The one value that `op` gives for `v`.
+pub fn one(p: List[plan.Fun], op: plan.Op, env: Scope, v: value.V, mut m: Machine) -> value.V {
+    match op.e {
+        Me => v,
+        Const(c) => c,
+        Var(d) => var(env, d),
+        Key(t, name, needle) => {
+            if let Me = t.e { return key(v, name, needle, mut m) }
+            let x = one(p, t, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            key(x, name, needle, mut m)
+        },
+        Pipe(a, b) => {
+            let x = one(p, a, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            one(p, b, env, x, mut m)
+        },
+        Test(t, a, b) => {
+            let y = one(p, b, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            let x = one(p, a, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            value.Bool(test(t, x, y))
+        },
+        Math(o, a, b) => {
+            let y = one(p, b, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            let x = one(p, a, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            math(o, x, y, mut m)
+        },
+        And(a, b) => {
+            let x = one(p, a, env, v, mut m)
+            if m.stop != 0 || !value.truthy(x) { return value.Bool(false) }
+            value.Bool(value.truthy(one(p, b, env, v, mut m)))
+        },
+        Or(a, b) => {
+            let x = one(p, a, env, v, mut m)
+            if m.stop != 0 || value.truthy(x) { return value.Bool(true) }
+            value.Bool(value.truthy(one(p, b, env, v, mut m)))
+        },
+        If(c, a, b) => {
+            let x = one(p, c, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            one(p, if value.truthy(x) { a } else { b }, env, v, mut m)
+        },
+        Call(id, out, args) => one(p, p[id].body, enter(id, out, args, env), v, mut m),
+        Up(n, a) => one(p, a, skip(env, n), v, mut m),
+        As(src, body) => {
+            let x = one(p, src, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            one(p, body, Val(x, env), v, mut m)
+        },
+        At(t, k) => {
+            let i = one(p, k, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            let x = one(p, t, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            checked(lib.index(x, i), mut m)
+        },
+        Cut(t, lo, hi) => {
+            let a = one(p, lo, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            let b = one(p, hi, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            let x = one(p, t, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            checked(lib.cut(x, a, b), mut m)
+        },
+        Neg(a) => {
+            let x = one(p, a, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            if value.is_number(x) { value.negated(x) } else { fail(mut m, "{lib.named(x)} cannot be negated") }
+        },
+        Collect(a) => collect(p, a, env, v, mut m),
+        Object(ms) => {
+            let mut o = value.Obj([])
+            for e in ms {
+                let k = one(p, e.0, env, v, mut m)
+                if m.stop != 0 { return value.Null }
+                match k {
+                    Str(s) => {
+                        let x = one(p, e.1, env, v, mut m)
+                        if m.stop != 0 { return value.Null }
+                        o.set(s, x)
+                    },
+                    _ => { return fail(mut m, "Object keys must be strings") },
+                }
+            }
+            o
+        },
+        Text(form, parts) => {
+            let mut s = ""
+            for i in 0..<parts.len() {
+                let x = one(p, parts[i], env, v, mut m)
+                if m.stop != 0 { return value.Null }
+                match x {
+                    Str(t) if i % 2 == 0 || form == "" => { s = s + t },
+                    _ => {
+                        let t = lib.format(if form == "" { "text" } else { form }, x)
+                        match checked(t, mut m) {
+                            Str(t) => { s = s + t },
+                            _ => { return value.Null },
+                        }
+                    },
+                }
+            }
+            value.Str(s)
+        },
+        Alt(a, b) => {
+            let x = one(p, a, env, v, mut m)
+            if m.stop == 1 { m.stop = 0 } else if m.stop != 0 { return value.Null } else if value.truthy(x) { return x }
+            one(p, b, env, v, mut m)
+        },
+        Reduce(src, start, turn) => {
+            let s = one(p, start, env, v, mut m)
+            if m.stop != 0 { return value.Null }
+            reduce(p, src, turn, env, v, s, mut m)
+        },
+        Do(f, args) => native(p, f, args, env, v, mut m),
+        Set(o, path, rhs) => {
+            let mut x = v
+            assign(p, o, path, rhs, env, mut x, mut m)
+            if m.stop != 0 { value.Null } else { x }
+        },
+        Del(path) => {
+            let mut ps: List[value.V] = []
+            let at = m.lists.len()
+            m.lists.push([])
+            places(p, path, env, v, mut m, |mut m: Machine, x: value.V| m.lists[at].push(x))
+            ps = m.lists.pop() ?? []
+            if m.stop != 0 { return value.Null }
+            checked(lib.delete(v, ps), mut m)
+        },
+        SortBy(how, f) => sort_by(p, how, f, env, v, mut m),
+        AnyAll(any, src, f) => {
+            let at = m.counts.len()
+            m.counts.push(0)
+            let label = fresh(mut m)
+            each(p, src, env, v, mut m, |mut m: Machine, x: value.V| {
+                each(p, f, env, x, mut m, |mut m: Machine, y: value.V| {
+                    if value.truthy(y) == any {
+                        m.counts[at] = 1
+                        m.stop = 2
+                        m.label = label
+                    }
+                })
+            })
+            if m.stop == 2 && m.label == label { m.stop = 0 }
+            let hit = m.counts.pop() ?? 0
+            value.Bool((hit == 1) == any)
+        },
+        Ways(ws) => {
+            let mut x = value.Null
+            for i in 0..<ws.len() {
+                x = one(p, ws[i], env, v, mut m)
+                if m.stop != 1 || i + 1 == ws.len() { return x }
+                m.stop = 0
+            }
+            x
+        },
+        _ => {
+            // a step that gives several, where one is wanted: its last
+            let xs = collect(p, op, env, v, mut m)
+            match xs {
+                Arr(ys) => ys.last() ?? value.Null,
+                _ => value.Null,
+            }
+        },
+    }
+}
+
+fn fresh(mut m: Machine) -> Int {
+    m.labels = m.labels + 1
+    m.labels
+}
+
+pub fn checked(r: Result[value.V, Str], mut m: Machine) -> value.V {
+    match r {
+        Ok(v) => v,
+        Err(e) => fail(mut m, e),
+    }
+}
+
+pub fn test(t: plan.Test, x: value.V, y: value.V) -> Bool {
+    match t {
+        Eq => value.same_value(x, y),
+        Ne => !value.same_value(x, y),
+        Lt => value.compare(x, y) < 0,
+        Le => value.compare(x, y) <= 0,
+        Gt => value.compare(x, y) > 0,
+        Ge => value.compare(x, y) >= 0,
+    }
+}
+
+pub fn math(o: plan.Arith, x: value.V, y: value.V, mut m: Machine) -> value.V {
+    if let Int(a) = x && let Int(b) = y {
+        match o {
+            Add => { return value.int(a + b) },
+            Sub => { return value.int(a - b) },
+            Mul => {
+                if a.abs() < 0x5000000 && b.abs() < 0x5000000 && a != 0 && b != 0 { return value.Int(a * b) }
+            },
+            Div => {
+                if b != 0 && a % b == 0 && a != 0 { return value.Int(a / b) }
+            },
+            Rem => {
+                if b != 0 && a >= 0 { return value.Int(a % b.abs()) }
+            },
+        }
+    }
+    checked(lib.math(o, x, y), mut m)
+}
+
+fn collect(p: List[plan.Fun], a: plan.Op, env: Scope, v: value.V, mut m: Machine) -> value.V {
+    if a.one {
+        let x = one(p, a, env, v, mut m)
+        return if m.stop != 0 { value.Null } else { value.Arr([x]) }
+    }
+    let at = m.lists.len()
+    m.lists.push([])
+    each(p, a, env, v, mut m, |mut m: Machine, x: value.V| m.lists[at].push(x))
+    let got = m.lists.pop() ?? []
+    if m.stop != 0 { value.Null } else { value.Arr(got) }
+}
+
+fn reduce(p: List[plan.Fun], src: plan.Op, turn: plan.Op, env: Scope, v: value.V, start: value.V, mut m: Machine) -> value.V {
+    let at = m.lists.len()
+    m.lists.push([start])
+    each(p, src, env, v, mut m, |mut m: Machine, x: value.V| {
+        let mut state = m.lists[at].pop() ?? value.Null
+        step(p, turn, Val(x, env), mut state, mut m)
+        m.lists[at].push(state)
+    })
+    let got = m.lists.pop() ?? []
+    if m.stop != 0 { value.Null } else { got[0] }
+}
+
+// `v` changed to what `op` gives for it, where it is when it can be: the
+// last of several, Null for none.
+fn step(p: List[plan.Fun], op: plan.Op, env: Scope, mut v: value.V, mut m: Machine) {
+    match op.e {
+        Me => {},
+        Pipe(a, b) if a.one => {
+            step(p, a, env, mut v, mut m)
+            if m.stop == 0 { step(p, b, env, mut v, mut m) }
+        },
+        If(c, a, b) => {
+            let x = one(p, c, env, v, mut m)
+            if m.stop == 0 {
+                step(p, if value.truthy(x) { a } else { b }, env, mut v, mut m)
+            }
+        },
+        As(src, body) if src.one => {
+            let x = one(p, src, env, v, mut m)
+            if m.stop == 0 { step(p, body, Val(x, env), mut v, mut m) }
+        },
+        Math(o, a, b) if is_me(a) => {
+            let y = one(p, b, env, v, mut m)
+            if m.stop == 0 { math_in(o, mut v, y, mut m) }
+        },
+        Set(o, path, rhs) => assign(p, o, path, rhs, env, mut v, mut m),
+        _ => {
+            if op.one {
+                v = one(p, op, env, v, mut m)
+                return
+            }
+            let at = m.lists.len()
+            m.lists.push([value.Null])
+            each(p, op, env, v, mut m, |mut m: Machine, x: value.V| { m.lists[at][0] = x })
+            let got = m.lists.pop() ?? []
+            if m.stop == 0 { v = got[0] }
+        },
+    }
+}
+
+fn math_in(o: plan.Arith, mut v: value.V, y: value.V, mut m: Machine) {
+    if let Add = o {
+        // text and lists grow in place
+        let held = value.take(mut v)
+        match (held, y) {
+            (Str(s), Str(t)) => {
+                let mut s = s
+                s = s + t
+                v = value.Str(s)
+                return
+            },
+            (Arr(xs), Arr(ys)) => {
+                let mut xs = xs
+                for x in ys { xs.push(x) }
+                v = value.Arr(xs)
+                return
+            },
+            (h, _) => { v = h },
+        }
+    }
+    v = math(o, v, y, mut m)
+}
+
+fn is_me(op: plan.Op) -> Bool {
+    match op.e {
+        Me => true,
+        _ => false,
+    }
+}
+
+// ---------- updates ----------
+
+fn math_of(o: Str) -> plan.Arith {
+    match o {
+        "+=" => plan.plus(),
+        "-=" => Sub,
+        "*=" => Mul,
+        "/=" => Div,
+        _ => Rem,
+    }
+}
+
+fn assign(p: List[plan.Fun], o: Str, path: plan.Op, rhs: plan.Op, env: Scope, mut v: value.V, mut m: Machine) {
+    if o == "|=" {
+        update(p, path, env, mut v, mut m, |mut m: Machine, mut x: value.V| {
+            if rhs.one {
+                step(p, rhs, env, mut x, mut m)
+                return
+            }
+            // the first value it gives; for none the place goes
+            let label = fresh(mut m)
+            let at = m.lists.len()
+            m.lists.push([])
+            each(p, rhs, env, x, mut m, |mut m: Machine, y: value.V| {
+                m.lists[at].push(y)
+                m.stop = 2
+                m.label = label
+            })
+            if m.stop == 2 && m.label == label { m.stop = 0 }
+            let got = m.lists.pop() ?? []
+            if got.is_empty() { m.gone = true } else { x = got[0] }
+        })
+        return
+    }
+    let y = one(p, rhs, env, v, mut m)
+    if m.stop != 0 { return }
+    if o == "=" {
+        update(p, path, env, mut v, mut m, |mut m: Machine, mut x: value.V| { x = y })
+    } else if o == "//=" {
+        update(p, path, env, mut v, mut m, |mut m: Machine, mut x: value.V| {
+            if !value.truthy(x) { x = y }
+        })
+    } else {
+        let how = math_of(o)
+        update(p, path, env, mut v, mut m, |mut m: Machine, mut x: value.V| math_in(how, mut x, y, mut m))
+    }
+}
+
+// Whether the places `op` names can be changed as they are found.
+fn direct(op: plan.Op, env: Scope) -> Bool {
+    match op.e {
+        Me | Empty => true,
+        Key(t, _, _) => direct(t, env),
+        At(t, k) => k.one && direct(t, env),
+        Each(t) => direct(t, env),
+        Pipe(a, b) => direct(a, env) && direct(b, env),
+        Select(c) => c.one,
+        If(c, a, b) => direct(a, env) && direct(b, env),
+        Arg(d) => {
+            let (a, at) = arg(env, d)
+            direct(a, at)
+        },
+        _ => false,
+    }
+}
+
+fn update(p: List[plan.Fun], op: plan.Op, env: Scope, mut v: value.V, mut m: Machine, f: fn(mut Machine, mut value.V)) {
+    if direct(op, env) {
+        place(p, op, env, mut v, mut m, f)
+        if m.gone {
+            m.gone = false
+            v = value.Null
+        }
+        return
+    }
+    let at = m.lists.len()
+    m.lists.push([])
+    places(p, op, env, v, mut m, |mut m: Machine, x: value.V| m.lists[at].push(x))
+    let found = m.lists.pop() ?? []
+    let mut gone: List[value.V] = []
+    for q in found {
+        if m.stop != 0 { return }
+        let Arr(ks) = q else { return }
+        deep(ks, 0, mut v, mut m, f)
+        if m.gone {
+            m.gone = false
+            gone.push(q)
+        }
+    }
+    if !gone.is_empty() && m.stop == 0 { v = checked(lib.delete(v, gone), mut m) }
+}
+
+// Changes what is at the path `ks` from its `i`th step on.
+fn deep(ks: List[value.V], i: Int, mut v: value.V, mut m: Machine, f: fn(mut Machine, mut value.V)) {
+    if i == ks.len() {
+        f(mut m, mut v)
+        return
+    }
+    slot(ks[i], mut v, mut m, |mut m: Machine, mut x: value.V| {
+        deep(ks, i + 1, mut x, mut m, f)
+    }, false)
+}
+
+// Changes the member or item `k` of `v`. When `f` says it is gone, it goes
+// if `drop`.
+fn slot(k: value.V, mut v: value.V, mut m: Machine, f: fn(mut Machine, mut value.V), drop: Bool) {
+    if let Str(name) = k {
+        named(name, mut v, mut m, f, drop)
+        return
+    }
+    if let Int(n) = k && value.is_list(v) {
+        v.open()
+        let held = value.take(mut v)
+        let Arr(xs) = held else { return }
+        let mut xs = xs
+        let i = if n < 0 { n + xs.len() } else { n }
+        if i >= 0 && i < xs.len() {
+            f(mut m, mut xs[i])
+            if m.gone && drop {
+                m.gone = false
+                xs = xs.take(i) + xs.skip(i + 1)
+            }
+            v = value.Arr(xs)
+            return
+        }
+        v = value.Arr(xs)
+    }
+    // what is not there, a slice, or what is wrong
+    let mut x = checked(lib.index(v, k), mut m)
+    if m.stop != 0 { return }
+    f(mut m, mut x)
+    if m.stop != 0 { return }
+    if m.gone {
+        if drop {
+            m.gone = false
+            v = checked(lib.delete(v, [value.Arr([k])]), mut m)
+        }
+        return
+    }
+    v = checked(lib.put(v, k, x), mut m)
+}
+
+fn named(name: Str, mut v: value.V, mut m: Machine, f: fn(mut Machine, mut value.V), drop: Bool) {
+    if let Null = v { v = value.Obj([]) }
+    if !value.is_object(v) {
+        fail(mut m, lib.no_index(v, name))
+        return
+    }
+    v.open()
+    let held = value.take(mut v)
+    if let Obj(fs) = held {
+        let mut fs = fs
+        for i in 0..<fs.len() {
+            if fs[i].k == name {
+                f(mut m, mut fs[i].v)
+                if m.gone && drop {
+                    m.gone = false
+                    fs = fs.take(i) + fs.skip(i + 1)
+                }
+                v = value.Obj(fs)
+                return
+            }
+        }
+        v = value.Obj(fs)
+    } else if let Big(o) = held {
+        let mut o = o
+        if o.contains(name) {
+            f(mut m, mut o[name])
+            if m.gone && drop {
+                m.gone = false
+                o.remove(name)
+            }
+            v = Big(o)
+            return
+        }
+        v = Big(o)
+    }
+    let mut x = value.Null
+    f(mut m, mut x)
+    if m.gone {
+        if drop { m.gone = false }
+        return
+    }
+    v.set(name, x)
+}
+
+// Runs `f` on each place in `v` that `op` names.
+fn place(p: List[plan.Fun], op: plan.Op, env: Scope, mut v: value.V, mut m: Machine, f: fn(mut Machine, mut value.V)) {
+    if m.stop != 0 { return }
+    match op.e {
+        Me => f(mut m, mut v),
+        Key(t, name, _) => {
+            if let Me = t.e {
+                named(name, mut v, mut m, f, true)
+                return
+            }
+            place(p, t, env, mut v, mut m, |mut m: Machine, mut x: value.V| named(name, mut x, mut m, f, true))
+        },
+        At(t, k) => {
+            let i = one(p, k, env, v, mut m)
+            if m.stop != 0 { return }
+            place(p, t, env, mut v, mut m, |mut m: Machine, mut x: value.V| slot(i, mut x, mut m, f, true))
+        },
+        Each(t) => {
+            if let Me = t.e {
+                every(mut v, mut m, f)
+                return
+            }
+            place(p, t, env, mut v, mut m, |mut m: Machine, mut x: value.V| every(mut x, mut m, f))
+        },
+        Pipe(a, b) => place(p, a, env, mut v, mut m, |mut m: Machine, mut x: value.V| place(p, b, env, mut x, mut m, f)),
+        Select(c) => {
+            if value.truthy(one(p, c, env, v, mut m)) && m.stop == 0 { f(mut m, mut v) }
+        },
+        If(c, a, b) => {
+            let x = one(p, c, env, v, mut m)
+            place(p, if value.truthy(x) { a } else { b }, env, mut v, mut m, f)
+        },
+        Arg(d) => {
+            let (a, at) = arg(env, d)
+            place(p, a, at, mut v, mut m, f)
+        },
+        _ => {},
+    }
+}
+
+fn every(mut v: value.V, mut m: Machine, f: fn(mut Machine, mut value.V)) {
+    v.open()
+    let held = value.take(mut v)
+    match held {
+        Arr(xs) => {
+            let mut xs = xs
+            let mut gone = false
+            let mut keep = 0
+            for i in 0..<xs.len() {
+                f(mut m, mut xs[i])
+                if m.stop != 0 { return }
+                if m.gone {
+                    m.gone = false
+                    gone = true
+                } else {
+                    if gone { xs[keep] = xs[i] }
+                    keep = keep + 1
+                }
+            }
+            if gone { xs.truncate(keep) }
+            v = value.Arr(xs)
+        },
+        Obj(fs) => {
+            let mut fs = fs
+            let mut keep = 0
+            for i in 0..<fs.len() {
+                f(mut m, mut fs[i].v)
+                if m.stop != 0 { return }
+                if m.gone { m.gone = false } else {
+                    if keep < i { fs[keep] = fs[i] }
+                    keep = keep + 1
+                }
+            }
+            fs.truncate(keep)
+            v = value.Obj(fs)
+        },
+        Big(o) => {
+            let mut fs: List[value.F] = []
+            for (k, x) in o.entries() {
+                let mut x = x
+                f(mut m, mut x)
+                if m.stop != 0 { return }
+                if m.gone { m.gone = false } else { fs.push(value.F { k, v: x }) }
+            }
+            v = value.object(fs)
+        },
+        h => { bad(mut m, "Cannot iterate over {lib.named(h)}") },
+    }
+}
+
+pub fn steps(q: Path) -> List[value.V] {
+    let mut out: List[value.V] = []
+    walk(q, mut out)
+    out
+}
+
+fn walk(q: Path, mut out: List[value.V]) {
+    if let Then(k, up) = q {
+        walk(up, mut out)
+        out.push(k)
+    }
+}
+
+// ---------- several values ----------
+
+// An error from what comes after a `try` goes through it.
+fn onward(mut m: Machine) {
+    if m.stop == 1 || m.stop == 3 {
+        m.stop = 3
+        m.passed = m.passed + 1
+    }
+}
+
+// What a `try` sees when the filter in it is done.
+fn arrived(mut m: Machine) {
+    if m.stop == 3 {
+        m.passed = m.passed - 1
+        if m.passed == 0 { m.stop = 1 }
+    }
+}
+
+// Whether the error at hand is one for the `try` it has come to.
+fn caught(mut m: Machine) -> Bool {
+    if m.stop == 1 {
+        m.stop = 0
+        return true
+    }
+    arrived(mut m)
+    false
+}
+
+// Hands each value that `op` gives for `v` to `k`.
+pub fn each(p: List[plan.Fun], op: plan.Op, env: Scope, v: value.V, mut m: Machine, k: fn(mut Machine, value.V)) {
+    let mut op = op
+    let mut env = env
+    let mut v = v
+    while m.stop == 0 {
+        if op.one {
+            let x = one(p, op, env, v, mut m)
+            if m.stop == 0 { k(mut m, x) }
+            return
+        }
+        match op.e {
+            Pipe(a, b) => {
+                if a.one {
+                    v = one(p, a, env, v, mut m)
+                    op = b
+                    continue
+                }
+                if let Arg(d) = a.e {
+                    let (f, at) = arg(env, d)
+                    if f.one {
+                        v = one(p, f, at, v, mut m)
+                        op = b
+                        continue
+                    }
+                }
+                if b.one {
+                    each(p, a, env, v, mut m, |mut m: Machine, x: value.V| {
+                        let y = one(p, b, env, x, mut m)
+                        if m.stop == 0 { k(mut m, y) }
+                    })
+                } else { each(p, a, env, v, mut m, |mut m: Machine, x: value.V| each(p, b, env, x, mut m, k)) }
+                return
+            },
+            Comma(a, b) => {
+                each(p, a, env, v, mut m, k)
+                op = b
+            },
+            Each(t) => {
+                if t.one {
+                    let x = one(p, t, env, v, mut m)
+                    items(x, mut m, k)
+                    return
+                }
+                each(p, t, env, v, mut m, |mut m: Machine, x: value.V| items(x, mut m, k))
+                return
+            },
+            Select(c) => {
+                if c.one {
+                    let x = one(p, c, env, v, mut m)
+                    if m.stop == 0 && value.truthy(x) { k(mut m, v) }
+                    return
+                }
+                let me = v
+                each(p, c, env, v, mut m, |mut m: Machine, x: value.V| {
+                    if value.truthy(x) { k(mut m, me) }
+                })
+                return
+            },
+            Empty => { return },
+            If(c, a, b) => {
+                let x = one(p, c, env, v, mut m)
+                op = if value.truthy(x) { a } else { b }
+            },
+            Key(t, name, needle) => {
+                each(p, t, env, v, mut m, |mut m: Machine, x: value.V| {
+                    let y = key(x, name, needle, mut m)
+                    if m.stop == 0 { k(mut m, y) }
+                })
+                return
+            },
+            At(t, i) => {
+                let i = one(p, i, env, v, mut m)
+                if m.stop != 0 { return }
+                each(p, t, env, v, mut m, |mut m: Machine, x: value.V| {
+                    let y = checked(lib.index(x, i), mut m)
+                    if m.stop == 0 { k(mut m, y) }
+                })
+                return
+            },
+            Cut(t, lo, hi) => {
+                let lo = one(p, lo, env, v, mut m)
+                if m.stop != 0 { return }
+                let hi = one(p, hi, env, v, mut m)
+                if m.stop != 0 { return }
+                each(p, t, env, v, mut m, |mut m: Machine, x: value.V| {
+                    let y = checked(lib.cut(x, lo, hi), mut m)
+                    if m.stop == 0 { k(mut m, y) }
+                })
+                return
+            },
+            As(src, body) => {
+                if src.one {
+                    let x = one(p, src, env, v, mut m)
+                    env = Val(x, env)
+                    op = body
+                    continue
+                }
+                let me = v
+                let out = env
+                each(p, src, env, v, mut m, |mut m: Machine, x: value.V| each(p, body, Val(x, out), me, mut m, k))
+                return
+            },
+            Call(id, out, args) => {
+                env = enter(id, out, args, env)
+                op = p[id].body
+            },
+            Arg(d) => { (op, env) = arg(env, d) },
+            Up(n, a) => {
+                env = skip(env, n)
+                op = a
+            },
+            Down => {
+                down(v, mut m, k)
+                return
+            },
+            Recurse(f) => {
+                recurse(p, f, env, v, mut m, k)
+                return
+            },
+            Try(a, h) => {
+                each(p, a, env, v, mut m, |mut m: Machine, x: value.V| {
+                    k(mut m, x)
+                    onward(mut m)
+                })
+                if !caught(mut m) { return }
+                let Some(h) = h else { return }
+                v = m.err
+                // `break` as an error is not one to catch
+                op = h
+            },
+            Ways(ws) => {
+                for i in 0..<ws.len() {
+                    each(p, ws[i], env, v, mut m, |mut m: Machine, x: value.V| {
+                        k(mut m, x)
+                        onward(mut m)
+                    })
+                    if i + 1 == ws.len() {
+                        arrived(mut m)
+                        return
+                    }
+                    if !caught(mut m) { return }
+                }
+                return
+            },
+            Alt(a, b) => {
+                let at = m.counts.len()
+                m.counts.push(0)
+                each(p, a, env, v, mut m, |mut m: Machine, x: value.V| {
+                    if value.truthy(x) {
+                        m.counts[at] = 1
+                        k(mut m, x)
+                        onward(mut m)
+                    }
+                })
+                let _ = caught(mut m)
+                let some = m.counts.pop() ?? 0
+                if some == 1 { return }
+                op = b
+            },
+            Reduce(src, start, turn) => {
+                let me = v
+                let out = env
+                each(p, start, env, v, mut m, |mut m: Machine, s: value.V| {
+                    let y = reduce(p, src, turn, out, me, s, mut m)
+                    if m.stop == 0 { k(mut m, y) }
+                })
+                return
+            },
+            Foreach(src, start, turn, shown) => {
+                let me = v
+                let out = env
+                each(p, start, env, v, mut m, |mut m: Machine, s: value.V| {
+                    let at = m.lists.len()
+                    m.lists.push([s])
+                    each(p, src, out, me, mut m, |mut m: Machine, x: value.V| {
+                        let state = m.lists[at][0]
+                        each(p, turn, Val(x, out), state, mut m, |mut m: Machine, y: value.V| {
+                            m.lists[at][0] = y
+                            each(p, shown, Val(x, out), y, mut m, k)
+                        })
+                    })
+                    let _ = m.lists.pop()
+                })
+                return
+            },
+            Label(body) => {
+                let label = fresh(mut m)
+                each(p, body, Val(value.Int(label), env), v, mut m, k)
+                if m.stop == 2 && m.label == label { m.stop = 0 }
+                return
+            },
+            Break(d) => {
+                if let Int(label) = var(env, d) { m.label = label }
+                m.stop = 2
+                return
+            },
+            Range(a, b, by) => {
+                let a = one(p, a, env, v, mut m)
+                if m.stop != 0 { return }
+                let b = one(p, b, env, v, mut m)
+                if m.stop != 0 { return }
+                let by = one(p, by, env, v, mut m)
+                if m.stop != 0 { return }
+                range(a, b, by, mut m, k)
+                return
+            },
+            First(f) => {
+                let label = fresh(mut m)
+                each(p, f, env, v, mut m, |mut m: Machine, x: value.V| {
+                    k(mut m, x)
+                    if m.stop == 0 {
+                        m.stop = 2
+                        m.label = label
+                    }
+                })
+                if m.stop == 2 && m.label == label { m.stop = 0 }
+                return
+            },
+            Limit(n, f) => {
+                let x = one(p, n, env, v, mut m)
+                if m.stop != 0 { return }
+                let most = value.float(x)
+                if most < 0.0 {
+                    fail(mut m, "limit doesn't support negative count")
+                    return
+                }
+                if most <= 0.0 { return }
+                let label = fresh(mut m)
+                let at = m.counts.len()
+                m.counts.push(0)
+                each(p, f, env, v, mut m, |mut m: Machine, x: value.V| {
+                    m.counts[at] = m.counts[at] + 1
+                    let last = m.counts[at].to_float() >= most
+                    k(mut m, x)
+                    if last && m.stop == 0 {
+                        m.stop = 2
+                        m.label = label
+                    }
+                })
+                let _ = m.counts.pop()
+                if m.stop == 2 && m.label == label { m.stop = 0 }
+                return
+            },
+            Paths(f) => {
+                places(p, f, env, v, mut m, k)
+                return
+            },
+            Inputs => {
+                while m.stop == 0 {
+                    match m.feed.next() {
+                        One(x) => k(mut m, x),
+                        Bad(e) => { bad(mut m, e) },
+                        Done => { return },
+                    }
+                }
+                return
+            },
+            _ => { return },
+        }
+    }
+}
+
+fn range(a: value.V, b: value.V, by: value.V, mut m: Machine, k: fn(mut Machine, value.V)) {
+    if !value.is_number(a) || !value.is_number(b) || !value.is_number(by) {
+        fail(mut m, "Range bounds must be numeric")
+        return
+    }
+    if let Int(lo) = a && let Int(step) = by && step != 0 {
+        let end = value.float(b)
+        let hi = if step > 0 {
+            (0.0 - (0.0 - end)).to_int() + (if end > end.to_int().to_float() { 1 } else { 0 })
+        } else {
+            end.to_int() - (if end < end.to_int().to_float() { 1 } else { 0 })
+        }
+        let mut i = lo
+        while m.stop == 0 && (if step > 0 { i < hi } else { i > hi }) {
+            k(mut m, value.int(i))
+            i = i + step
+        }
+        return
+    }
+    let (x, end, step) = (value.float(a), value.float(b), value.float(by))
+    let mut x = x
+    while m.stop == 0 && (if step > 0.0 { x < end } else if step < 0.0 { x > end } else { x < end }) {
+        k(mut m, value.number(x))
+        x = x + step
+    }
+}
+
+// The items of an array or the values of an object.
+fn items(v: value.V, mut m: Machine, k: fn(mut Machine, value.V)) {
+    if m.stop != 0 { return }
+    match v {
+        Arr(xs) => {
+            for x in xs {
+                k(mut m, x)
+                if m.stop != 0 { return }
+            }
+        },
+        Obj(fs) => {
+            for f in fs {
+                k(mut m, f.v)
+                if m.stop != 0 { return }
+            }
+        },
+        Big(o) => {
+            for x in o.values() {
+                k(mut m, x)
+                if m.stop != 0 { return }
+            }
+        },
+        Raw(d, i) => {
+            if value.repeats(v) {
+                items(value.made(v), mut m, k)
+                return
+            }
+            let mut at = value.start(d, i)
+            while at >= 0 {
+                k(mut m, value.at(d, at))
+                if m.stop != 0 { return }
+                at = value.after(d, i, at)
+            }
+        },
+        _ => { bad(mut m, "Cannot iterate over {lib.named(v)}") },
+    }
+}
+
+fn down(v: value.V, mut m: Machine, k: fn(mut Machine, value.V)) {
+    k(mut m, v)
+    if m.stop != 0 || (!value.is_list(v) && !value.is_object(v)) { return }
+    items(v, mut m, |mut m: Machine, x: value.V| down(x, mut m, k))
+}
+
+fn recurse(p: List[plan.Fun], f: plan.Op, env: Scope, v: value.V, mut m: Machine, k: fn(mut Machine, value.V)) {
+    let mut v = v
+    while m.stop == 0 {
+        k(mut m, v)
+        if m.stop != 0 { return }
+        if !f.one {
+            each(p, f, env, v, mut m, |mut m: Machine, x: value.V| recurse(p, f, env, x, mut m, k))
+            return
+        }
+        v = one(p, f, env, v, mut m)
+    }
+}
+
+// ---------- paths ----------
+
+fn not_a_path(v: value.V, mut m: Machine) { bad(mut m, "Invalid path expression with result {lib.shortened(v, 29)}") }
+
+fn off(q: Path) -> Bool {
+    if let Off = q { true } else { false }
+}
+
+// The end of a path: `k` gets the steps to the place.
+fn places(p: List[plan.Fun], op: plan.Op, env: Scope, v: value.V, mut m: Machine, k: fn(mut Machine, value.V)) {
+    paths(p, op, env, Start, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+        if off(q) { not_a_path(x, mut m) } else { k(mut m, value.Arr(steps(q))) }
+    })
+}
+
+// Whether the member `i` of `v` can be named: not when `v` was made.
+fn near(q: Path, v: value.V, i: value.V, mut m: Machine) -> Bool {
+    if off(q) { bad(mut m, "Invalid path expression near attempt to access element {lib.short(i)} of {lib.shortened(v, 29)}") }
+    !off(q)
+}
+
+// A way as a value, to keep it with others.
+fn kept(q: Path) -> value.V {
+    if off(q) { value.Null } else { value.Arr(steps(q)) }
+}
+
+// Hands each value that `op` gives for `v` to `k`, with the way to it.
+fn paths(p: List[plan.Fun], op: plan.Op, env: Scope, q: Path, v: value.V, mut m: Machine, k: fn(mut Machine, Path, value.V)) {
+    if m.stop != 0 { return }
+    match op.e {
+        Me => k(mut m, q, v),
+        Const(Null) => k(mut m, q, value.Null),
+        Key(t, name, needle) => paths(p, t, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+            if !near(q, x, value.Str(name), mut m) { return }
+            let y = key(x, name, needle, mut m)
+            if m.stop == 0 { k(mut m, Then(value.Str(name), q), y) }
+        }),
+        At(t, i) => {
+            let i = one(p, i, env, v, mut m)
+            if m.stop != 0 { return }
+            paths(p, t, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                if !near(q, x, i, mut m) { return }
+                let y = checked(lib.index(x, i), mut m)
+                if m.stop == 0 { k(mut m, Then(i, q), y) }
+            })
+        },
+        Cut(t, lo, hi) => {
+            let lo = one(p, lo, env, v, mut m)
+            if m.stop != 0 { return }
+            let hi = one(p, hi, env, v, mut m)
+            if m.stop != 0 { return }
+            let i = value.Obj([value.F { k: "start", v: lo }, value.F { k: "end", v: hi }])
+            paths(p, t, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                if !near(q, x, i, mut m) { return }
+                let y = checked(lib.cut(x, lo, hi), mut m)
+                if m.stop == 0 { k(mut m, Then(i, q), y) }
+            })
+        },
+        Each(t) => paths(p, t, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| item_paths(q, x, mut m, k)),
+        Pipe(a, b) => paths(p, a, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| paths(p, b, env, q, x, mut m, k)),
+        Comma(a, b) => {
+            paths(p, a, env, q, v, mut m, k)
+            paths(p, b, env, q, v, mut m, k)
+        },
+        Select(c) => each(p, c, env, v, mut m, |mut m: Machine, x: value.V| {
+            if value.truthy(x) { k(mut m, q, v) }
+        }),
+        Empty => {},
+        If(c, a, b) => {
+            let x = one(p, c, env, v, mut m)
+            paths(p, if value.truthy(x) { a } else { b }, env, q, v, mut m, k)
+        },
+        As(src, body) => each(p, src, env, v, mut m, |mut m: Machine, x: value.V| paths(p, body, Val(x, env), q, v, mut m, k)),
+        Call(id, out, args) => paths(p, p[id].body, enter(id, out, args, env), q, v, mut m, k),
+        Arg(d) => {
+            let (f, at) = arg(env, d)
+            paths(p, f, at, q, v, mut m, k)
+        },
+        Up(n, a) => paths(p, a, skip(env, n), q, v, mut m, k),
+        Down => down_paths(q, v, mut m, k),
+        Recurse(f) => recurse_paths(p, f, env, q, v, mut m, k),
+        Try(a, h) => {
+            paths(p, a, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                k(mut m, q, x)
+                onward(mut m)
+            })
+            if caught(mut m) {
+                if let Some(h) = h {
+                    let e = m.err
+                    paths(p, h, env, Start, e, mut m, k)
+                }
+            }
+        },
+        Alt(a, b) => {
+            let at = m.counts.len()
+            m.counts.push(0)
+            paths(p, a, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                if value.truthy(x) {
+                    m.counts[at] = 1
+                    k(mut m, q, x)
+                    onward(mut m)
+                }
+            })
+            let _ = caught(mut m)
+            let some = m.counts.pop() ?? 0
+            if some == 0 { paths(p, b, env, q, v, mut m, k) }
+        },
+        Ways(ws) => {
+            for i in 0..<ws.len() {
+                paths(p, ws[i], env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                    k(mut m, q, x)
+                    onward(mut m)
+                })
+                if i + 1 == ws.len() {
+                    arrived(mut m)
+                    return
+                }
+                if !caught(mut m) { return }
+            }
+        },
+        Reduce(src, start, turn) => paths(p, start, env, q, v, mut m, |mut m: Machine, q0: Path, s: value.V| {
+            // the state is kept with its way: the path as an array, then it
+            let at = m.lists.len()
+            m.lists.push([kept(q0), s])
+            each(p, src, env, v, mut m, |mut m: Machine, x: value.V| {
+                let way = walked(m.lists[at][0])
+                let state = m.lists[at][1]
+                paths(p, turn, Val(x, env), way, state, mut m, |mut m: Machine, q: Path, y: value.V| { m.lists[at] = [kept(q), y] })
+            })
+            let got = m.lists.pop() ?? []
+            if m.stop == 0 { k(mut m, walked(got[0]), got[1]) }
+        }),
+        Foreach(src, start, turn, shown) => paths(p, start, env, q, v, mut m, |mut m: Machine, q0: Path, s: value.V| {
+            let at = m.lists.len()
+            m.lists.push([kept(q0), s])
+            each(p, src, env, v, mut m, |mut m: Machine, x: value.V| {
+                let way = walked(m.lists[at][0])
+                let state = m.lists[at][1]
+                paths(p, turn, Val(x, env), way, state, mut m, |mut m: Machine, q: Path, y: value.V| {
+                    m.lists[at] = [kept(q), y]
+                    paths(p, shown, Val(x, env), q, y, mut m, k)
+                })
+            })
+            let _ = m.lists.pop()
+        }),
+        Label(body) => {
+            let label = fresh(mut m)
+            paths(p, body, Val(value.Int(label), env), q, v, mut m, k)
+            if m.stop == 2 && m.label == label { m.stop = 0 }
+        },
+        Break(d) => {
+            if let Int(label) = var(env, d) { m.label = label }
+            m.stop = 2
+        },
+        First(f) => {
+            let label = fresh(mut m)
+            paths(p, f, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                k(mut m, q, x)
+                if m.stop == 0 {
+                    m.stop = 2
+                    m.label = label
+                }
+            })
+            if m.stop == 2 && m.label == label { m.stop = 0 }
+        },
+        Limit(n, f) => {
+            let most = value.float(one(p, n, env, v, mut m))
+            if m.stop != 0 || most <= 0.0 { return }
+            let label = fresh(mut m)
+            let at = m.counts.len()
+            m.counts.push(0)
+            paths(p, f, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| {
+                m.counts[at] = m.counts[at] + 1
+                let last = m.counts[at].to_float() >= most
+                k(mut m, q, x)
+                if last && m.stop == 0 {
+                    m.stop = 2
+                    m.label = label
+                }
+            })
+            let _ = m.counts.pop()
+            if m.stop == 2 && m.label == label { m.stop = 0 }
+        },
+        Do(GetPath, args) => {
+            let way = one(p, args[0], env, v, mut m)
+            if m.stop != 0 { return }
+            let Some(ks) = value.list_of(way) else {
+                fail(mut m, "Path must be specified as an array")
+                return
+            }
+            let x = checked(lib.getpath(v, ks), mut m)
+            if off(q) && m.stop == 0 { not_a_path(x, mut m) }
+            let mut q = q
+            for s in ks { q = Then(s, q) }
+            if m.stop == 0 { k(mut m, q, x) }
+        },
+        Do(Error | ErrorMe, _) => {
+            let _ = one(p, op, env, v, mut m)
+        },
+        Do(Input, _) | Var(_) | Const(_) | Object(_) | Collect(_) | Text(..) | Math(..) | Do(..) => {
+            let x = one(p, op, env, v, mut m)
+            if m.stop == 0 { k(mut m, Off, x) }
+        },
+        _ => each(p, op, env, v, mut m, |mut m: Machine, x: value.V| k(mut m, Off, x)),
+    }
+}
+
+fn walked(v: value.V) -> Path {
+    if let Null = v { return Off }
+    let mut q = Start
+    for s in value.list_of(v) ?? [] { q = Then(s, q) }
+    q
+}
+
+fn item_paths(q: Path, v: value.V, mut m: Machine, k: fn(mut Machine, Path, value.V)) {
+    if off(q) {
+        bad(mut m, "Invalid path expression near attempt to iterate through {lib.shortened(v, 29)}")
+        return
+    }
+    if let Some(xs) = value.list_of(v) {
+        for i in 0..<xs.len() {
+            k(mut m, Then(value.Int(i), q), xs[i])
+            if m.stop != 0 { return }
+        }
+    } else if value.is_object(v) {
+        for f in value.members(v) {
+            k(mut m, Then(value.Str(f.k), q), f.v)
+            if m.stop != 0 { return }
+        }
+    } else { bad(mut m, "Cannot iterate over {lib.named(v)}") }
+}
+
+fn down_paths(q: Path, v: value.V, mut m: Machine, k: fn(mut Machine, Path, value.V)) {
+    k(mut m, q, v)
+    if m.stop != 0 || (!value.is_list(v) && !value.is_object(v)) { return }
+    item_paths(q, v, mut m, |mut m: Machine, q: Path, x: value.V| down_paths(q, x, mut m, k))
+}
+
+fn recurse_paths(p: List[plan.Fun], f: plan.Op, env: Scope, q: Path, v: value.V, mut m: Machine, k: fn(mut Machine, Path, value.V)) {
+    k(mut m, q, v)
+    paths(p, f, env, q, v, mut m, |mut m: Machine, q: Path, x: value.V| recurse_paths(p, f, env, q, x, mut m, k))
+}
+
+// ---------- functions that run filters or change the machine ----------
+
+fn sort_by(p: List[plan.Fun], how: plan.How, f: plan.Op, env: Scope, v: value.V, mut m: Machine) -> value.V {
+    let Some(xs) = value.list_of(v) else {
+        let what = match how {
+            InOrder | Groups | Once => "sorted, as it is not an array",
+            _ => "iterated over",
+        }
+        return fail(mut m, "{lib.named(v)} cannot be {what}")
+    }
+    let mut ks: List[value.Keyed] = []
+    for x in xs {
+        let k = if f.one { one(p, f, env, x, mut m) } else { collect(p, f, env, x, mut m) }
+        if m.stop != 0 { return value.Null }
+        ks.push(value.Keyed { key: k, v: x })
+    }
+    lib.by_key(how, ks)
+}
+
+fn native(p: List[plan.Fun], f: plan.Fn, args: List[plan.Op], env: Scope, v: value.V, mut m: Machine) -> value.V {
+    match f {
+        Input => {
+            return match m.feed.next() {
+                One(x) => x,
+                Bad(e) => fail(mut m, e),
+                Done => fail(mut m, "break"),
+            }
+        },
+        ErrorMe => {
+            m.stop = 1
+            m.err = v
+            return value.Null
+        },
+        Halt => {
+            m.stop = 4
+            return value.Null
+        },
+        InputLine => { return value.Int(m.feed.line()) },
+        InputFilename => {
+            return match m.feed.name {
+                Some(s) => value.Str(s),
+                None => value.Null,
+            }
+        },
+        _ => {},
+    }
+    let mut xs: List[value.V] = []
+    for a in args {
+        xs.push(one(p, a, env, v, mut m))
+        if m.stop != 0 { return value.Null }
+    }
+    match f {
+        Error => {
+            m.stop = 1
+            m.err = xs[0]
+            value.Null
+        },
+        HaltError => {
+            m.stop = 4
+            match xs[0] {
+                Int(n) => { m.code = n },
+                _ => { return fail(mut m, "halt_error/1: number required") },
+            }
+            m.lib.err.write(match v {
+                Str(s) => s,
+                Null => "",
+                _ => out.json_text(v) + "\n",
+            })
+            value.Null
+        },
+        Match | SplitRe => {
+            let r = matched(f, v, xs, mut m)
+            checked(r, mut m)
+        },
+        _ => {
+            let r = m.lib.call(f, v, xs)
+            checked(r, mut m)
+        },
+    }
+}
+
+pub fn nothing() -> Scope { Scope.End }
+
+// `_match(re; flags; test)` and `split(re; flags)`.
+fn matched(f: plan.Fn, v: value.V, xs: List[value.V], mut m: Machine) -> Result[value.V, Str] {
+    let Str(s) = v else { return Err("{lib.named(v)} cannot be matched, as it is not a string") }
+    let Str(pattern) = xs[0] else { return Err("{lib.named(xs[0])} is not a string") }
+    let flags = match xs[1] {
+        Null => "",
+        Str(s) => s,
+        x => { return Err("{lib.named(x)} is not a string") },
+    }
+    let key = flags + "/" + pattern
+    if !m.patterns.contains(key) { m.patterns[key] = rx.compile(pattern, flags)? }
+    let r = m.patterns[key]
+    let t = rx.text_of(s)
+    if f == plan.Match && value.truthy(xs[2]) { return Ok(value.Bool(r.find(t, 0).is_some())) }
+    let mut all: List[value.V] = []
+    let global = f == plan.SplitRe || flags.contains("g")
+    let mut from = 0
+    let mut last = 0
+    while from <= t.n {
+        let Some(c) = r.find(t, from) else { break }
+        if f == plan.SplitRe {
+            all.push(value.Str(t.part(last, c[0].max(last))))
+            last = c[1]
+        } else { all.push(found(r, t, c)) }
+        if !global { break }
+        from = if c[1] == c[0] { c[1] + 1 } else { c[1] }
+    }
+    if f == plan.SplitRe { all.push(value.Str(t.part(last, t.n))) }
+    Ok(value.Arr(all))
+}
+
+fn field(k: Str, v: value.V) -> value.F { value.F { k, v } }
+
+fn found(r: rx.Regex, t: rx.Text, c: List[Int]) -> value.V {
+    let mut groups: List[value.V] = []
+    for i in 0..<r.names.len() {
+        let (a, b) = (c[i * 2 + 2], c[i * 2 + 3])
+        let name = field("name", if r.names[i] == "" { value.Null } else { value.Str(r.names[i]) })
+        let (at, len) = (field("offset", value.Int(if b < 0 { -1 } else { a })), field("length", value.Int(if b < 0 { 0 } else { b - a })))
+        let text = field("string", if b < 0 { value.Null } else { value.Str(t.part(a, b)) })
+        groups.push(value.Obj(if b <= a { [at, text, len, name] } else { [at, len, text, name] }))
+    }
+    value.Obj([field("offset", value.Int(c[0])), field("length", value.Int(c[1] - c[0])), field("string", value.Str(t.part(c[0], c[1]))), field("captures", value.Arr(groups))])
+}

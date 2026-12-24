@@ -1,0 +1,324 @@
+use edit
+use feed
+use lib
+use modules
+use out
+use plan
+use run
+use value
+use yaml
+
+// The value of an argument that is JSON.
+fn given(s: Str, what: Str) -> Result[value.V, Str] {
+    match lib.values(s) {
+        Ok(xs) if xs.len() == 1 => Ok(xs[0]),
+        _ => Err("Invalid JSON text passed to {what}"),
+    }
+}
+
+struct Options {
+    filter: Option[Str],
+    files: List[Str],
+    named: Map[Str, value.V],
+    from: feed.Form,
+    yaml: Bool,
+    raw: Bool,
+    joined: Bool,
+    empty: Bool,
+    slurp: Bool,
+    status: Bool,
+    sorted: Bool,
+    ascii: Bool,
+    indent: Int,
+    help: Bool,
+    // a zero byte after each value
+    nul: Bool,
+    // a file that holds the filter
+    program: Bool,
+    dirs: List[Str],
+    stream: Bool,
+    seq: Bool,
+    version: Bool,
+    places: List[value.V],
+}
+
+fn number_of(s: Str) -> Result[Int, Str] {
+    match s.parse_int() {
+        Some(n) if n >= 0 && n <= 16 => Ok(n),
+        _ => Err("cannot indent by {s}"),
+    }
+}
+
+fn formed(s: Str) -> Result[Bool, Str] {
+    match s {
+        "yaml" | "y" => Ok(true),
+        "json" | "j" => Ok(false),
+        _ => Err("unknown format {s} (json or yaml)"),
+    }
+}
+
+fn options(args: List[Str], fs: Fs) -> Result[Options, Str] {
+    let mut o = Options { filter: None, files: [], named: map(), from: Json, yaml: false, raw: false, joined: false, empty: false, slurp: false, status: false, sorted: false, ascii: false, indent: 2, help: false, nul: false, program: false, dirs: [], stream: false, seq: false, version: false, places: [] }
+    let mut to_yaml: Option[Bool] = None
+    let mut i = 0
+    // after `--`, and what the arguments are: files, texts or JSON
+    let mut over = false
+    let mut rest = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if over || !a.starts_with("-") || a == "-" {
+            if o.filter.is_none() { o.filter = Some(a) } else if rest == 0 { o.files.push(a) } else {
+                o.places.push(if rest == 1 { value.Str(a) } else { given(a, "positional arguments")? })
+            }
+            continue
+        }
+        if a == "--" {
+            over = true
+            continue
+        }
+        if a.starts_with("--") {
+            let eq = a.index_of("=") ?? a.len()
+            let name = a.slice(2, eq)
+            if ["arg", "argjson", "slurpfile", "rawfile"].contains(name) {
+                if i + 1 >= args.len() { return Err("--{name} takes a name and a value") }
+                let v = args[i + 1]
+                let got = match name {
+                    "arg" => value.Str(v),
+                    "argjson" => given(v, "--argjson")?,
+                    _ => match fs.read(v) {
+                        Ok(s) if name == "rawfile" => value.Str(s),
+                        Ok(s) => match lib.values(s) {
+                            Ok(xs) => value.Arr(xs),
+                            Err(e) => { return Err("Bad JSON in --slurpfile {args[i]} {v}: {e}") },
+                        },
+                        Err(e) => { return Err("Bad JSON in --{name} {args[i]} {v}: could not open {v}: {e.message()}") },
+                    },
+                }
+                if !o.named.contains(args[i]) { o.named[args[i]] = got }
+                i = i + 2
+                continue
+            }
+            match name {
+                "raw-output" => { o.raw = true },
+                "join-output" => {
+                    o.raw = true
+                    o.joined = true
+                },
+                "compact-output" => { o.indent = 0 },
+                "null-input" => { o.empty = true },
+                "raw-input" => { o.from = Lines },
+                "slurp" => { o.slurp = true },
+                "sort-keys" => { o.sorted = true },
+                "ascii-output" => { o.ascii = true },
+                "exit-status" => { o.status = true },
+                "tab" => { o.indent = -1 },
+                "monochrome-output" | "color-output" | "unbuffered" | "binary" => {},
+                "args" => { rest = 1 },
+                "jsonargs" => { rest = 2 },
+                "from-file" => { o.program = true },
+                "stream" => { o.stream = true },
+                "seq" => { o.seq = true },
+                "raw-output0" => {
+                    o.raw = true
+                    o.nul = true
+                },
+                "version" => { o.version = true },
+                "library-path" => {
+                    if i >= args.len() { return Err("-L takes a parameter: (e.g. -L /search/path or -L/search/path)") }
+                    o.dirs.push(args[i])
+                    i = i + 1
+                },
+                "help" => { o.help = true },
+                "indent" => {
+                    if i >= args.len() { return Err("--indent takes a number") }
+                    o.indent = number_of(args[i])?
+                    i = i + 1
+                },
+                _ => { return Err("unknown option {a}") },
+            }
+            continue
+        }
+        let mut k = 1
+        while k < a.len() {
+            let c = a.slice(k, k + 1)
+            k = k + 1
+            match c {
+                "r" => { o.raw = true },
+                "j" => {
+                    o.raw = true
+                    o.joined = true
+                },
+                "c" => { o.indent = 0 },
+                "n" => { o.empty = true },
+                "R" => { o.from = Lines },
+                "s" => { o.slurp = true },
+                "S" => { o.sorted = true },
+                "a" => { o.ascii = true },
+                "e" => { o.status = true },
+                "M" | "C" | "b" => {},
+                "f" => { o.program = true },
+                "V" => { o.version = true },
+                "L" => {
+                    let v = a.slice(k, a.len())
+                    k = a.len()
+                    if v == "" {
+                        if i >= args.len() { return Err("-L takes a parameter: (e.g. -L /search/path or -L/search/path)") }
+                        o.dirs.push(args[i])
+                        i = i + 1
+                    } else { o.dirs.push(v) }
+                },
+                "h" => { o.help = true },
+                "p" | "o" | "I" => {
+                    let mut v = a.slice(k, a.len())
+                    if v.starts_with("=") { v = v.slice(1, v.len()) }
+                    if v == "" {
+                        if i >= args.len() { return Err("-{c} takes a value") }
+                        v = args[i]
+                        i = i + 1
+                    }
+                    if c == "I" { o.indent = number_of(v)? } else if c == "o" { to_yaml = Some(formed(v)?) } else {
+                        o.from = if formed(v)? { Yaml } else { Json }
+                    }
+                    k = a.len()
+                },
+                _ => { return Err("unknown option -{c}") },
+            }
+        }
+    }
+    o.yaml = to_yaml ?? (match o.from {
+        Yaml => true,
+        _ => false,
+    })
+    Ok(o)
+}
+
+fn show(mut m: run.Machine, v: value.V) {
+    m.last = v
+    m.shown = m.shown + 1
+    if m.yaml {
+        if m.told != 0 && m.told != m.doc { m.to.put("---\n") }
+        m.told = m.doc
+        if let Str(s) = v {
+            m.to.put(s)
+            m.to.put("\n")
+            return
+        }
+        // the document's own text with the changes in it, if that can be
+        if let Some((text, old)) = m.feed.source() && let Some((lead, t)) = edit.patch(text, old, v) {
+            if m.told == 1 && m.shown == 1 { m.to.put(lead) }
+            m.to.put(t)
+            return
+        }
+        let t = yaml.stringify(feed.to_yaml(v))
+        m.to.put(t)
+        if !t.ends_with("\n") { m.to.put("\n") }
+        return
+    }
+    if m.seq { m.to.put("\u{1e}") }
+    if m.raw && let Str(s) = v { m.to.put(s) } else { m.to.value(v, 0) }
+    m.to.put(m.end)
+}
+
+fn go(p: plan.Program, v: value.V, mut m: run.Machine, err: Stderr) {
+    m.doc = m.doc + 1
+    run.each(p.funs, p.main, run.nothing(), v, mut m, show)
+    if m.stop == 1 || m.stop == 2 {
+        m.to.flush()
+        err.write(match m.err {
+            Str(s) => "limq: error: {s}\n",
+            x => "limq: error (not a string): {out.json_text(x)}\n",
+        })
+        m.code = 5
+        m.stop = 0
+    }
+}
+
+fn main(root: Root) -> Int {
+    let o = match options(root.args(), root.fs) {
+        Ok(o) => o,
+        Err(e) => {
+            root.stderr.write("limq: {e}\n")
+            return 2
+        },
+    }
+    if o.version {
+        root.stdout.print("limq 0.1")
+        return 0
+    }
+    if o.help {
+        root.stdout.print("usage: limq [-rjcnsRSae] [-p json|yaml] [-o json|yaml] [-I N] [--arg NAME VALUE] [--argjson NAME JSON] [-L DIR] FILTER [FILE...]")
+        return 0
+    }
+    let mut o = o
+    let mut text = o.filter ?? "."
+    if o.program {
+        match root.fs.read(text) {
+            Ok(s) => { text = s },
+            Err(e) => {
+                root.stderr.write("limq: error: Could not open {text}: {e.message()}\n")
+                return 2
+            },
+        }
+        // a script says `#!/usr/bin/env limq`: that is a comment
+    }
+    let mut named = value.Obj([])
+    for k in o.named.keys() { named.set(k, o.named[k]) }
+    if !o.named.contains("ARGS") { o.named["ARGS"] = value.Obj([value.F { k: "positional", v: value.Arr(o.places) }, value.F { k: "named", v: named }]) }
+    let load = modules.Loader { fs: root.fs, dirs: o.dirs }
+    let p = match plan.plan(text, o.named, load) {
+        Ok(p) => p,
+        Err(e) => {
+            root.stderr.write("limq: {e}\n")
+            return 3
+        },
+    }
+    let mut to = out.out(Some(root.stdout))
+    to.indent = o.indent
+    to.sorted = o.sorted
+    to.ascii = o.ascii
+    let mut m = run.machine(feed.feed(root.fs, root.stdin, o.files, o.from), lib.Lib { err: root.stderr, clock: root.clock, env: root.env, load }, to)
+    m.feed.stream = o.stream
+    m.feed.keep = o.yaml && !o.slurp && !o.empty
+    m.feed.count = text.contains("input_line_number")
+    if o.slurp && let Lines = o.from {
+        m.feed.whole = true
+        o.slurp = false
+    }
+    m.raw = o.raw
+    m.yaml = o.yaml
+    m.end = if o.joined { "" } else if o.nul { "\0" } else { "\n" }
+    m.seq = o.seq
+    if o.empty { go(p, value.Null, mut m, root.stderr) } else if o.slurp {
+        let mut xs: List[value.V] = []
+        while true {
+            match m.feed.next() {
+                One(x) => { xs.push(x) },
+                Bad(e) => {
+                    root.stderr.write("limq: error: {e}\n")
+                    return 2
+                },
+                Done => { break },
+            }
+        }
+        go(p, value.Arr(xs), mut m, root.stderr)
+    } else {
+        while m.stop == 0 {
+            match m.feed.next() {
+                One(x) => go(p, x, mut m, root.stderr),
+                Bad(e) => {
+                    m.to.flush()
+                    root.stderr.write("limq: error: {e}\n")
+                    m.code = 2
+                },
+                Done => { break },
+            }
+        }
+    }
+    m.to.flush()
+    if m.feed.failed > 0 && m.code == 0 { m.code = 2 }
+    if o.status && m.code == 0 {
+        return if m.shown == 0 { 4 } else if value.truthy(m.last) { 0 } else { 1 }
+    }
+    m.code
+}

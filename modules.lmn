@@ -1,0 +1,74 @@
+// The files a filter imports.
+use lang
+use lib
+use value
+
+pub struct Loader {
+    pub fs: Fs,
+    // where modules are looked for
+    pub dirs: List[Str],
+}
+
+pub fn parent(path: Str) -> Str {
+    if let Some(i) = path.last_index_of("/") { path.slice(0, i) } else { "." }
+}
+
+fn join(dir: Str, path: Str) -> Str {
+    let mut p = path
+    while p.starts_with("./") { p = p.slice(2, p.len()) }
+    if p.starts_with("/") || dir == "" || dir == "." { return p }
+    // `a/./b` and `a/../b` are walked here: a grant names no such path
+    let mut parts: List[Str] = []
+    for s in (dir + "/" + p).split("/") {
+        if s == "." { continue }
+        if s == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." && parts[parts.len() - 1] != "" { parts.truncate(parts.len() - 1) } else { parts.push(s) }
+    }
+    parts.join("/")
+}
+
+fn find(self: Loader, path: Str, meta: value.V, dir: Str, kind: Str) -> Result[(Str, Str), Str] {
+    let mut dirs: List[Str] = []
+    let search = value.get(meta, "search", value.needle("search"))
+    for d in value.list_of(search) ?? [search] {
+        if let Str(s) = d { dirs.push(join(dir, s)) }
+    }
+    let last = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    for d in dirs + self.dirs {
+        for p in [join(d, path) + kind, join(d, path) + "/" + last + kind] {
+            if let Ok(text) = self.fs.read(p) { return Ok((p, text)) }
+        }
+    }
+    Err("module not found: {path}")
+}
+
+pub fn code(self: Loader, path: Str, meta: value.V, dir: Str) -> Result[(Str, Str), Str] { self.find(path, meta, dir, ".jq") }
+
+pub fn data(self: Loader, path: Str, meta: value.V, dir: Str) -> Result[value.V, Str] {
+    let (p, text) = self.find(path, meta, dir, ".json")?
+    match lib.values(text) {
+        Ok(xs) => Ok(value.Arr(xs)),
+        Err(e) => Err("{p}: {e}"),
+    }
+}
+
+// What `modulemeta` says of the module `name`.
+pub fn meta(self: Loader, name: Str) -> Result[value.V, Str] {
+    let (path, text) = self.code(name, value.Null, "")?
+    let m = match lang.library(text) {
+        Ok(m) => m,
+        Err(e) => { return Err("{path}: {e}") },
+    }
+    let mut o = if value.is_object(m.meta) { m.meta } else { value.Obj([]) }
+    o.set("deps", value.Arr(m.imports.map(|i| {
+        let mut d = if value.is_object(i.meta) { i.meta } else { value.Obj([]) }
+        let data = i.name.starts_with("$")
+        if i.name != "" {
+            d.set("as", value.Str(if data { i.name.slice(1, i.name.len()) } else { i.name }))
+        }
+        d.set("is_data", value.Bool(data))
+        d.set("relpath", value.Str(i.path))
+        d
+    })))
+    o.set("defs", value.Arr(m.defs.map(|f| value.Str("{f.name}/{f.params.len()}"))))
+    Ok(o)
+}

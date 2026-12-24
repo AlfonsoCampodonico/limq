@@ -1,0 +1,1156 @@
+// The functions that take values and give one: no filters run in here.
+use base64
+use out
+use maths
+use modules
+use plan
+use dates
+use time
+use tape
+use text
+use url
+use wrong
+use value
+
+pub struct Lib {
+    pub err: Stderr,
+    pub clock: Clock,
+    pub env: Env,
+    pub load: modules.Loader,
+}
+
+// ---------- messages ----------
+
+// A value's text, cut when it is long.
+pub fn short(v: value.V) -> Str {
+    shortened(v, 14)
+}
+
+pub fn shortened(v: value.V, most: Int) -> Str {
+    let s = out.json_text(v)
+    if s.len() <= most { return s }
+    let mut n = most - 3
+    let b = s.to_bytes()
+    while n > 0 && b[n] & 0xc0 == 0x80 { n = n - 1 }
+    s.slice(0, n) + "..."
+}
+
+pub fn no_index(v: value.V, key: Str) -> Str {
+    "Cannot index {value.type_name(v)} with string" + (if key.len() < 30 { " \"{key}\"" } else { "" })
+}
+
+pub fn named(v: value.V) -> Str { "{value.type_name(v)} ({short(v)})" }
+
+fn both(a: value.V, b: value.V, what: Str) -> Result[value.V, Str] { Err("{named(a)} and {named(b)} cannot be {what}") }
+
+// ---------- texts by character ----------
+
+fn plain(b: Bytes) -> Bool {
+    for i in 0..<b.len() {
+        if b[i] >= 128 { return false }
+    }
+    true
+}
+
+pub fn width(s: Str) -> Int {
+    let b = s.to_bytes()
+    let mut n = 0
+    for i in 0..<b.len() {
+        if b[i] & 0xc0 != 0x80 { n = n + 1 }
+    }
+    n
+}
+
+// The byte where the character `n` starts.
+fn offset(b: Bytes, n: Int) -> Int {
+    let mut left = n
+    let mut i = 0
+    while i < b.len() {
+        if b[i] & 0xc0 != 0x80 {
+            if left == 0 { return i }
+            left = left - 1
+        }
+        i = i + 1
+    }
+    i
+}
+
+// The character that starts at or before the byte `n`.
+fn character(b: Bytes, n: Int) -> Int {
+    let mut c = 0
+    for i in 0..<n {
+        if b[i] & 0xc0 != 0x80 { c = c + 1 }
+    }
+    c
+}
+
+fn code(c: Str) -> Int {
+    let b = c.to_bytes()
+    match b.len() {
+        1 => if b[0] < 128 { b[0] } else { 0xfffd },
+        2 => (b[0] & 31) << 6 | b[1] & 63,
+        3 => (b[0] & 15) << 12 | (b[1] & 63) << 6 | b[2] & 63,
+        4 => (b[0] & 7) << 18 | (b[1] & 63) << 12 | (b[2] & 63) << 6 | b[3] & 63,
+        _ => 0xfffd,
+    }
+}
+
+// ---------- members and items ----------
+
+fn floor(x: Float) -> Int {
+    let n = x.to_int()
+    if n.to_float() > x { n - 1 } else { n }
+}
+
+fn whole(v: value.V) -> Int {
+    match v {
+        Int(n) => n,
+        _ => floor(value.float(v)),
+    }
+}
+
+// An index, without its fraction.
+fn toward(v: value.V) -> Int {
+    match v {
+        Int(n) => n,
+        _ => value.float(v).to_int(),
+    }
+}
+
+pub fn index(v: value.V, k: value.V) -> Result[value.V, Str] {
+    match k {
+        Str(s) => {
+            if value.is_object(v) { return Ok(value.get(v, s, value.needle(s))) }
+            if let Null = v { return Ok(value.Null) }
+            return Err(no_index(v, s))
+        },
+        Int(_) | Num(_) | Lit(_) => {
+            if let Null = v { return Ok(value.Null) }
+            if !value.is_list(v) { return Err("Cannot index {value.type_name(v)} with number") }
+            let f = value.float(k)
+            if f != f { return Ok(value.Null) }
+            let mut n = toward(k)
+            match v {
+                Arr(xs) => {
+                    if n < 0 { n = n + xs.len() }
+                    return Ok(xs.get(n) ?? value.Null)
+                },
+                Raw(d, i) => {
+                    if n < 0 { n = n + value.count(v) }
+                    if n < 0 { return Ok(value.Null) }
+                    let mut at = value.start(d, i)
+                    while at >= 0 && n > 0 {
+                        at = value.after(d, i, at)
+                        n = n - 1
+                    }
+                    return Ok(if at < 0 { value.Null } else { value.at(d, at) })
+                },
+                _ => { return Ok(value.Null) },
+            }
+        },
+        _ => {},
+    }
+    if value.is_object(k) && (value.is_list(v) || value.type_name(v) == "null" || value.type_name(v) == "string") {
+        if let Null = v { return Ok(value.Null) }
+        if !value.has(k, "start") || !value.has(k, "end") { return Err("Array/string slice indices must be integers") }
+        return cut(v, value.get(k, "start", value.needle("start")), value.get(k, "end", value.needle("end")))
+    }
+    if value.is_list(k) && value.is_list(v) { return Ok(indices(v, k)) }
+    Err("Cannot index {value.type_name(v)} with {value.type_name(k)}")
+}
+
+// Where a slice starts and ends in `n` items.
+fn span(lo: value.V, hi: value.V, n: Int) -> Result[(Int, Int), Str] {
+    let mut a = 0
+    let mut b = n
+    match lo {
+        Null => {},
+        Int(k) => { a = k },
+        Num(_) | Lit(_) => {
+            let x = value.float(lo)
+            if x == x { a = floor(x) }
+        },
+        _ => { return Err("Array/string slice indices must be integers") },
+    }
+    match hi {
+        Null => {},
+        Int(k) => { b = k },
+        Num(_) | Lit(_) => {
+            let x = value.float(hi)
+            if x == x { b = 0 - floor(0.0 - x) }
+        },
+        _ => { return Err("Array/string slice indices must be integers") },
+    }
+    if a < 0 { a = a + n }
+    if b < 0 { b = b + n }
+    a = a.max(0).min(n)
+    b = b.max(a).min(n)
+    Ok((a, b))
+}
+
+pub fn cut(v: value.V, lo: value.V, hi: value.V) -> Result[value.V, Str] {
+    match v {
+        Null => Ok(value.Null),
+        Str(s) => {
+            let b = s.to_bytes()
+            let easy = plain(b)
+            let (x, y) = span(lo, hi, if easy { b.len() } else { width(s) })?
+            if easy { return Ok(value.Str(s.slice(x, y))) }
+            Ok(value.Str(s.slice(offset(b, x), offset(b, y))))
+        },
+        _ => {
+            let Some(xs) = value.list_of(v) else { return Err("Cannot index {value.type_name(v)} with object") }
+            let (x, y) = span(lo, hi, xs.len())?
+            Ok(value.Arr(xs.take(y).skip(x)))
+        },
+    }
+}
+
+// `v` with the member or item `k` set to `x`.
+pub fn put(v: value.V, k: value.V, x: value.V) -> Result[value.V, Str] {
+    match k {
+        Str(s) => {
+            let mut o = v
+            if let Null = v { o = value.Obj([]) }
+            if !value.is_object(o) { return Err(no_index(v, s)) }
+            o.set(s, x)
+            return Ok(o)
+        },
+        Int(_) | Num(_) | Lit(_) => {
+            let mut xs: List[value.V] = []
+            match v {
+                Null => {},
+                _ => {
+                    let Some(ys) = value.list_of(v) else { return Err("Cannot index {value.type_name(v)} with number") }
+                    xs = ys
+                },
+            }
+            let f = value.float(k)
+            if f != f { return Err("Cannot set array element at NaN index") }
+            let mut n = toward(k)
+            if n < 0 {
+                n = n + xs.len()
+                if n < 0 { return Err("Out of bounds negative array index") }
+            }
+            if n > 536870911 { return Err("Array index too large") }
+            while xs.len() <= n { xs.push(value.Null) }
+            xs[n] = x
+            return Ok(value.Arr(xs))
+        },
+        _ => {},
+    }
+    if value.is_object(k) {
+        if let Str(_) = v { return Err("Cannot update string slices") }
+        if !value.has(k, "start") || !value.has(k, "end") { return Err("Array/string slice indices must be integers") }
+        let ys = match v {
+            Null => [],
+            _ => match value.list_of(v) {
+                Some(ys) => ys,
+                None => { return Err("Cannot update field at object index of {value.type_name(v)}") },
+            },
+        }
+        let Some(new) = value.list_of(x) else { return Err("A slice of an array can only be assigned another array") }
+        let (a, b) = span(value.get(k, "start", value.needle("start")), value.get(k, "end", value.needle("end")), ys.len())?
+        return Ok(value.Arr(ys.take(a) + new + ys.skip(b)))
+    }
+    if value.is_list(k) && value.is_list(v) { return Err("Cannot update field at array index of array") }
+    Err("Cannot index {value.type_name(v)} with {value.type_name(k)}")
+}
+
+pub fn getpath(v: value.V, ks: List[value.V]) -> Result[value.V, Str] {
+    let mut x = v
+    for k in ks {
+        if let Null = x { return Ok(value.Null) }
+        x = index(x, k)?
+    }
+    Ok(x)
+}
+
+fn setpath(v: value.V, ks: List[value.V], i: Int, x: value.V) -> Result[value.V, Str] {
+    if i == ks.len() { return Ok(x) }
+    let old = index(v, ks[i])?
+    put(v, ks[i], setpath(old, ks, i + 1, x)?)
+}
+
+// `v` without what is at each of the paths.
+pub fn delete(v: value.V, paths: List[value.V]) -> Result[value.V, Str] {
+    let mut ps: List[List[value.V]] = []
+    for p in paths {
+        let Some(ks) = value.list_of(p) else { return Err("Path must be specified as an array") }
+        if ks.is_empty() { return Ok(value.Null) }
+        ps.push(ks)
+    }
+    drop(v, ps, 0)
+}
+
+fn drop(v: value.V, ps: List[List[value.V]], i: Int) -> Result[value.V, Str] {
+    if ps.is_empty() { return Ok(v) }
+    if let Null = v { return Ok(value.Null) }
+    if value.is_object(v) {
+        let mut by: Map[Str, List[List[value.V]]] = map()
+        for p in ps {
+            match p[i] {
+                Str(s) => {
+                    if !by.contains(s) { by[s] = [] }
+                    by[s].push(p)
+                },
+                k => {
+                    return Err(if value.is_number(k) { "Cannot delete field at array index of object" } else { "Cannot delete field at {value.type_name(k)} index of object" })
+                },
+            }
+        }
+        let mut fs: List[value.F] = []
+        for f in value.members(v) {
+            match by.get(f.k) {
+                None => { fs.push(f) },
+                Some(qs) => {
+                    if qs.all(|q| q.len() > i + 1) { fs.push(value.F { k: f.k, v: drop(f.v, qs, i + 1)? }) }
+                },
+            }
+        }
+        return Ok(value.object(fs))
+    }
+    let Some(xs) = value.list_of(v) else {
+        return match ps[0][i] {
+            Str(s) => Err("Cannot delete field at object index of {value.type_name(v)}"),
+            _ => Err("Cannot delete field at array index of {value.type_name(v)}"),
+        }
+    }
+    let mut gone = xs.map(|x| false)
+    let mut by: Map[Int, List[List[value.V]]] = map()
+    for p in ps {
+        let k = p[i]
+        if value.is_number(k) {
+            let mut n = toward(k)
+            if n < 0 { n = n + xs.len() }
+            if n < 0 || n >= xs.len() { continue }
+            if p.len() == i + 1 { gone[n] = true } else {
+                if !by.contains(n) { by[n] = [] }
+                by[n].push(p)
+            }
+        } else if value.is_object(k) {
+            let (a, b) = span(value.get(k, "start", value.needle("start")), value.get(k, "end", value.needle("end")), xs.len())?
+            if p.len() > i + 1 {
+                // a path into a slice: on its own
+                let inner = drop(value.Arr(xs.take(b).skip(a)), [p], i + 1)?
+                return Ok(value.Arr(xs.take(a) + (value.list_of(inner) ?? []) + xs.skip(b)))
+            }
+            for n in a..<b { gone[n] = true }
+        } else { return Err("Cannot delete field at object index of array") }
+    }
+    let mut ys: List[value.V] = []
+    for n in 0..<xs.len() {
+        if gone[n] { continue }
+        match by.get(n) {
+            None => { ys.push(xs[n]) },
+            Some(qs) => { ys.push(drop(xs[n], qs, i + 1)?) },
+        }
+    }
+    Ok(value.Arr(ys))
+}
+
+// Where `k` is found in `v`.
+fn indices(v: value.V, k: value.V) -> value.V {
+    let xs = value.list_of(v) ?? []
+    let ks = value.list_of(k) ?? []
+    let mut at: List[value.V] = []
+    if ks.is_empty() { return value.Arr([]) }
+    for i in 0..<xs.len() - ks.len() + 1 {
+        let mut same = true
+        for j in 0..<ks.len() {
+            if !value.same_value(xs[i + j], ks[j]) {
+                same = false
+                break
+            }
+        }
+        if same { at.push(value.Int(i)) }
+    }
+    value.Arr(at)
+}
+
+fn found(s: Str, t: Str) -> List[value.V] {
+    let mut at: List[value.V] = []
+    if t == "" { return at }
+    let b = s.to_bytes()
+    let mut from = 0
+    let mut chars = 0
+    while let Some(k) = s.slice(from, s.len()).index_of(t) {
+        chars = chars + character(b.slice(from, from + k + 1), k)
+        at.push(value.Int(chars))
+        // the next may overlap this one
+        from = from + k + 1
+        chars = chars + 1
+        while from < b.len() && b[from] & 0xc0 == 0x80 { from = from + 1 }
+    }
+    at
+}
+
+// ---------- maths ----------
+
+pub fn math(o: plan.Arith, x: value.V, y: value.V) -> Result[value.V, Str] {
+    if value.is_number(x) && value.is_number(y) {
+        let (a, b) = (value.float(x), value.float(y))
+        return match o {
+            Add => Ok(value.number(a + b)),
+            Sub => Ok(value.number(a - b)),
+            Mul => Ok(value.number(a * b)),
+            Div => if b == 0.0 { both(x, y, "divided because the divisor is zero") } else { Ok(value.number(a / b)) },
+            Rem => {
+                if a != a || b != b { return Ok(value.Num(a + b)) }
+                let (n, by) = (a.to_int(), b.to_int())
+                if by == 0 { return both(x, y, "divided (remainder) because the divisor is zero") }
+                if by == -1 { return Ok(value.Int(0)) }
+                Ok(value.int(n % by))
+            },
+        }
+    }
+    match o {
+        Add => {
+            if let Null = x { return Ok(y) }
+            if let Null = y { return Ok(x) }
+            if let Str(a) = x && let Str(b) = y { return Ok(value.Str(a + b)) }
+            if value.is_list(x) && value.is_list(y) { return Ok(value.Arr((value.list_of(x) ?? []) + (value.list_of(y) ?? []))) }
+            if value.is_object(x) && value.is_object(y) {
+                let mut o = x
+                for f in value.members(y) { o.set(f.k, f.v) }
+                return Ok(o)
+            }
+            both(x, y, "added")
+        },
+        Sub => {
+            if value.is_list(x) && value.is_list(y) {
+                let ys = value.list_of(y) ?? []
+                return Ok(value.Arr((value.list_of(x) ?? []).filter(|a| !ys.any(|b| value.same_value(a, b)))))
+            }
+            both(x, y, "subtracted")
+        },
+        Mul => {
+            if let Str(s) = x && value.is_number(y) { return repeat(s, value.float(y)) }
+            if let Str(s) = y && value.is_number(x) { return repeat(s, value.float(x)) }
+            if value.is_object(x) && value.is_object(y) { return Ok(merge(x, y)) }
+            both(x, y, "multiplied")
+        },
+        Div => {
+            if let Str(a) = x && let Str(b) = y { return Ok(split(a, b)) }
+            both(x, y, "divided")
+        },
+        Rem => both(x, y, "divided (remainder)"),
+    }
+}
+
+fn repeat(s: Str, n: Float) -> Result[value.V, Str] {
+    if n < 0.0 || n != n { return Ok(value.Null) }
+    let k = n.to_int()
+    if s.len() * k.min(1 << 32) > 2147483647 { return Err("Repeat string result too long") }
+    Ok(value.Str(text.repeat(s, if n > 0.0 && n < 1.0 { 0 } else { k })))
+}
+
+fn merge(x: value.V, y: value.V) -> value.V {
+    let mut o = x
+    for f in value.members(y) {
+        let old = value.get(o, f.k, value.needle(f.k))
+        o.set(f.k, if value.is_object(old) && value.is_object(f.v) { merge(old, f.v) } else { f.v })
+    }
+    o
+}
+
+fn split(s: Str, by: Str) -> value.V {
+    if s == "" { return value.Arr([]) }
+    if by == "" { return value.Arr(s.chars().map(|c| value.Str(c))) }
+    value.Arr(s.split(by).map(|c| value.Str(c)))
+}
+
+// ---------- sorting ----------
+
+pub fn by_key(how: plan.How, ks: List[value.Keyed]) -> value.V {
+    match how {
+        Least => {
+            if ks.is_empty() { return value.Null }
+            let mut b = ks[0]
+            for k in ks {
+                if value.compare(k.key, b.key) < 0 { b = k }
+            }
+            return b.v
+        },
+        Most => {
+            if ks.is_empty() { return value.Null }
+            let mut b = ks[0]
+            for k in ks {
+                if value.compare(k.key, b.key) >= 0 { b = k }
+            }
+            return b.v
+        },
+        _ => {},
+    }
+    let sorted = value.sorted(ks)
+    if let InOrder = how { return value.Arr(sorted.map(|k| k.v)) }
+    let mut xs: List[value.V] = []
+    let mut i = 0
+    while i < sorted.len() {
+        let mut j = i + 1
+        while j < sorted.len() && value.same_value(sorted[i].key, sorted[j].key) { j = j + 1 }
+        if let Groups = how {
+            let mut g: List[value.V] = []
+            for k in i..<j { g.push(sorted[k].v) }
+            xs.push(value.Arr(g))
+        } else { xs.push(sorted[i].v) }
+        i = j
+    }
+    value.Arr(xs)
+}
+
+fn own_order(how: plan.How, v: value.V, what: Str) -> Result[value.V, Str] {
+    let Some(xs) = value.list_of(v) else {
+        if what == "" { return both(v, v, "iterated over") }
+        return Err("{named(v)} cannot be sorted, as it is not an array")
+    }
+    Ok(by_key(how, xs.map(|x| value.Keyed { key: x, v: x })))
+}
+
+// ---------- formats ----------
+
+pub fn tostring(v: value.V) -> Str {
+    match v {
+        Str(s) => s,
+        _ => out.json_text(v),
+    }
+}
+
+fn sound(s: Str) -> Bool {
+    let b = tape.padded(s)
+    let mut i = 0
+    while i < s.len() {
+        let n = tape.character(b, i)
+        if n == 0 { return false }
+        i = i + n
+    }
+    true
+}
+
+pub fn format(form: Str, v: value.V) -> Result[value.V, Str] {
+    match form {
+        "text" => Ok(value.Str(tostring(v))),
+        "json" => Ok(value.Str(out.json_text(v))),
+        "csv" | "tsv" => {
+            let Some(xs) = value.list_of(v) else { return Err("{named(v)} cannot be {form}-formatted, only array") }
+            let mut parts: List[Str] = []
+            for x in xs {
+                parts.push(match x {
+                    Null => "",
+                    Bool(b) => "{b}",
+                    Int(_) | Num(_) | Lit(_) => out.json_text(x),
+                    Str(s) => if form == "csv" { "\"" + s.replace("\"", "\"\"") + "\"" } else { s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") },
+                    _ => { return Err("{named(x)} is not valid in a csv row") },
+                })
+            }
+            Ok(value.Str(parts.join(if form == "csv" { "," } else { "\t" })))
+        },
+        "html" => Ok(value.Str(tostring(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&apos;").replace("\"", "&quot;"))),
+        "uri" => Ok(value.Str(url.encode(tostring(v)))),
+        "urid" => match url.decode(tostring(v)) {
+            Ok(s) if sound(s) => Ok(value.Str(s)),
+            _ => Err("{named(v)} is not a valid uri encoding"),
+        },
+        "sh" => {
+            let mut parts: List[Str] = []
+            for x in value.list_of(v) ?? [v] {
+                match x {
+                    Str(s) => { parts.push("'" + s.replace("'", "'\\''") + "'") },
+                    _ => {
+                        if value.is_list(x) || value.is_object(x) { return Err("{named(x)} can not be escaped for shell") }
+                        parts.push(out.json_text(x))
+                    },
+                }
+            }
+            Ok(value.Str(parts.join(" ")))
+        },
+        "base64" => Ok(value.Str(base64.encode_str(tostring(v)))),
+        "base64d" => {
+            let mut s = tostring(v)
+            while s.ends_with("=") { s = s.slice(0, s.len() - 1) }
+            if s.len() % 4 == 1 { return Err("{named(v)} trailing base64 byte found") }
+            while s.len() % 4 != 0 { s = s + "=" }
+            match base64.decode(s) {
+                Ok(t) => Ok(value.Str(t.to_str())),
+                Err(_) => Err("{named(v)} is not valid base64 data"),
+            }
+        },
+        _ => Err("{form} is not a valid format"),
+    }
+}
+
+// ---------- the rest, by name ----------
+
+pub fn parse(s: Str) -> Result[value.V, Str] {
+    let b = tape.padded(s)
+    let r = tape.read(b, tape.mark(b), s.len(), true, 10000)
+    if r.wrong != "" { return Err("{if r.roots.len() > 1 { "Unexpected extra JSON values" } else { wrong.message(b, s.len()) }} (while parsing '{s}')") }
+    if r.roots.is_empty() { return Err("Expected JSON value (while parsing '{s}')") }
+    if r.roots.len() > 1 || r.done < s.len() && s.slice(r.done, s.len()).trim() != "" { return Err("Unexpected extra JSON values (while parsing '{s}')") }
+    Ok(value.at([value.Doc { b, t: r.tape }], r.roots[0]))
+}
+
+fn number_text(s: Str) -> Option[value.V] {
+    if !tape.numeric(s) { return None }
+    match value.odd(tape.padded(s), 0) {
+        Lit(t) => Some(if let Some(n) = t.parse_int() && n.abs() <= value.exact() && t != "-0" { value.Int(n) } else { Lit(t) }),
+        v => Some(v),
+    }
+}
+
+fn contains(a: value.V, b: value.V) -> Result[Bool, Str] {
+    if value.is_object(a) && value.is_object(b) {
+        for f in value.members(b) {
+            if !value.has(a, f.k) || !contains(value.get(a, f.k, value.needle(f.k)), f.v)? { return Ok(false) }
+        }
+        return Ok(true)
+    }
+    if let Some(xs) = value.list_of(a) && let Some(ys) = value.list_of(b) {
+        for y in ys {
+            let mut some = false
+            for x in xs {
+                if value.type_name(x) == value.type_name(y) && contains(x, y)? {
+                    some = true
+                    break
+                }
+            }
+            if !some { return Ok(false) }
+        }
+        return Ok(true)
+    }
+    if let Str(s) = a && let Str(t) = b { return Ok(s.contains(t)) }
+    if value.type_name(a) == value.type_name(b) { return Ok(value.same_value(a, b)) }
+    Err("{named(a)} and {named(b)} cannot have their containment checked")
+}
+
+fn sum(v: value.V) -> Result[value.V, Str] {
+    let xs = match v {
+        Null => { return Ok(value.Null) },
+        _ => {
+            if value.is_object(v) { value.members(v).map(|f| f.v) } else {
+                let Some(xs) = value.list_of(v) else { return Err("Cannot iterate over {named(v)}") }
+                xs
+            }
+        },
+    }
+    if xs.is_empty() { return Ok(value.Null) }
+    let mut i = 1
+    let mut acc = xs[0]
+    if let Str(first) = acc {
+        let mut s = first
+        while i < xs.len() && let Str(t) = xs[i] {
+            s = s + t
+            i = i + 1
+        }
+        acc = value.Str(s)
+    } else if value.is_list(acc) {
+        let mut all = value.list_of(acc) ?? []
+        while i < xs.len() && value.is_list(xs[i]) {
+            for x in value.list_of(xs[i]) ?? [] { all.push(x) }
+            i = i + 1
+        }
+        acc = value.Arr(all)
+    }
+    while i < xs.len() {
+        acc = math(plan.plus(), acc, xs[i])?
+        i = i + 1
+    }
+    Ok(acc)
+}
+
+fn flat(xs: List[value.V], depth: Float, mut into: List[value.V]) {
+    for x in xs {
+        if depth > 0.0 && value.is_list(x) { flat(value.list_of(x) ?? [], depth - 1.0, mut into) } else { into.push(x) }
+    }
+}
+
+fn flatten(v: value.V, depth: Float) -> Result[value.V, Str] {
+    if depth < 0.0 { return Err("flatten depth must not be negative") }
+    let xs = if value.is_object(v) { value.members(v).map(|f| f.v) } else {
+        let Some(xs) = value.list_of(v) else { return Err("Cannot iterate over {named(v)}") }
+        xs
+    }
+    let mut into: List[value.V] = []
+    flat(xs, depth, mut into)
+    Ok(value.Arr(into))
+}
+
+fn keys(v: value.V, sorted: Bool) -> Result[value.V, Str] {
+    if value.is_object(v) {
+        let ks = value.members(v).map(|f| f.k)
+        return Ok(value.Arr(if sorted { ks.sort() } else { ks }.map(|k| value.Str(k))))
+    }
+    if value.is_list(v) {
+        let mut xs: List[value.V] = []
+        for i in 0..<value.count(v) { xs.push(value.Int(i)) }
+        return Ok(value.Arr(xs))
+    }
+    Err("{named(v)} has no keys")
+}
+
+fn entry(x: value.V, names: List[Str]) -> value.V {
+    for n in names {
+        let v = value.get(x, n, value.needle(n))
+        if value.truthy(v) { return v }
+    }
+    value.Null
+}
+
+fn from_entries(v: value.V) -> Result[value.V, Str] {
+    let xs = if value.is_object(v) { value.members(v).map(|f| f.v) } else {
+        let Some(xs) = value.list_of(v) else { return Err("Cannot iterate over {named(v)}") }
+        xs
+    }
+    let mut o = value.Obj([])
+    for x in xs {
+        if !value.is_object(x) { return Err(no_index(x, "key")) }
+        let k = match entry(x, ["key", "Key", "name", "Name"]) {
+            Str(s) => s,
+            k => { return Err("Cannot use {named(k)} as object key") },
+        }
+        let mut val = value.Null
+        for n in ["value", "Value"] {
+            if value.has(x, n) {
+                val = value.get(x, n, value.needle(n))
+                break
+            }
+        }
+        o.set(k, val)
+    }
+    Ok(o)
+}
+
+fn want(v: value.V) -> Result[Float, Str] {
+    if value.is_number(v) { Ok(value.float(v)) } else { Err("{named(v)} number required") }
+}
+
+fn rounded(v: value.V, how: Int) -> Result[value.V, Str] {
+    if let Int(_) = v { return Ok(v) }
+    let x = want(v)?
+    if x.abs() >= 9007199254740992.0 || x != x { return Ok(value.Num(x)) }
+    let down = floor(x).to_float()
+    let r = match how {
+        0 => down,
+        1 => if down == x { x } else { down + 1.0 },
+        // away from zero at a half; x + 0.5 would round just below one
+        2 => if x < 0.0 {
+            if x - down > 0.5 { down + 1.0 } else { down }
+        } else if x - down >= 0.5 { down + 1.0 } else { down },
+        3 => x.to_int().to_float(),
+        _ => {
+            let part = x - down
+            if part < 0.5 || part == 0.5 && floor(x) % 2 == 0 { down } else { down + 1.0 }
+        },
+    }
+    // what is left of a number below zero keeps its sign
+    Ok(value.number(if r == 0.0 && x < 0.0 { 0.0 * -1.0 } else { r }))
+}
+
+// Unicode's white space.
+fn blank(c: Int) -> Bool {
+    c == 32 || c >= 9 && c <= 13 || c == 0x85 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn trimmed(v: value.V, left: Bool, right: Bool) -> Result[value.V, Str] {
+    let Str(s) = v else { return Err("trim input must be a string") }
+    let b = s.to_bytes()
+    let mut lo = 0
+    let mut hi = b.len()
+    while left && lo < hi {
+        let n = tape.character(tape.padded(s.slice(lo, (lo + 4).min(hi))), 0)
+        if n == 0 || !blank(code(s.slice(lo, lo + n))) { break }
+        lo = lo + n
+    }
+    while right && hi > lo {
+        let mut n = 1
+        while n < 4 && hi - n > lo && b[hi - n] & 0xc0 == 0x80 { n = n + 1 }
+        if !blank(code(s.slice(hi - n, hi))) { break }
+        hi = hi - n
+    }
+    Ok(value.Str(s.slice(lo, hi)))
+}
+
+fn c_math(name: Str, v: value.V, xs: List[value.V]) -> Result[value.V, Str] {
+    if xs.is_empty() {
+        let x = want(v)?
+        let pair = |a: value.V, b: value.V| value.Arr([a, b])
+        return Ok(match name {
+            "frexp" => {
+                let (m, e) = maths.frexp(x)
+                pair(value.number(m), value.Int(e))
+            },
+            "modf" => {
+                let whole = if x.abs() < 4503599627370496.0 { x.to_int().to_float() } else { x }
+                pair(value.number(if x - x != 0.0 && x == x {
+                    if x < 0.0 { -0.0 } else { 0.0 }
+                } else if x < 0.0 && whole == x { -0.0 } else { x - whole }), value.number(whole))
+            },
+            "lgamma_r" => pair(value.number(maths.lgamma(x)), value.Int(maths.gamma_sign(x))),
+            _ => value.number(match name {
+                "exp" => maths.exp(x),
+                "exp2" => maths.exp2(x),
+                "exp10" => maths.exp10(x),
+                "expm1" => maths.expm1(x),
+                "log" => maths.log(x),
+                "log2" => maths.log2(x),
+                "log10" => maths.log10(x),
+                "log1p" => maths.log1p(x),
+                "sin" => maths.sin(x),
+                "cos" => maths.cos(x),
+                "tan" => maths.tan(x),
+                "asin" => maths.asin(x),
+                "acos" => maths.acos(x),
+                "atan" => maths.atan(x),
+                "sinh" => maths.sinh(x),
+                "cosh" => maths.cosh(x),
+                "tanh" => maths.tanh(x),
+                "asinh" => maths.asinh(x),
+                "acosh" => maths.acosh(x),
+                "atanh" => maths.atanh(x),
+                "cbrt" => maths.cbrt(x),
+                "tgamma" => maths.tgamma(x),
+                "erf" => maths.erf(x),
+                "erfc" => maths.erfc(x),
+                "logb" => if x == 0.0 { -1.0 / 0.0 } else if x - x != 0.0 { x * x } else { (maths.frexp(x).1 - 1).to_float() },
+                "significand" => if x == 0.0 || x - x != 0.0 { x } else { maths.frexp(x).0 * 2.0 },
+                _ => maths.lgamma(x),
+            }),
+        })
+    }
+    let a = want(xs[0])?
+    let b = want(xs[1])?
+    Ok(value.number(match name {
+        "atan2" => maths.atan2(a, b),
+        "hypot" => maths.hypot(a, b),
+        "fmod" => maths.fmod(a, b),
+        "remainder" | "drem" => maths.remainder(a, b),
+        "copysign" => if (b < 0.0 || b == 0.0 && 1.0 / b < 0.0) == (a < 0.0 || a == 0.0 && 1.0 / a < 0.0) { a } else { 0.0 - a },
+        "fdim" => if a != a || b != b { a + b } else if a > b { a - b } else { 0.0 },
+        "nextafter" | "nexttoward" => maths.next(a, b),
+        _ => maths.ldexp(a, b.to_int()),
+    }))
+}
+
+// ---------- dates ----------
+
+fn zone(self: Lib) -> time.Zone { time.local_zone(self.clock) ?? time.utc() }
+
+// The date of that many seconds, and the part of a second left over.
+fn broken(self: Lib, x: Float, local: Bool) -> Result[(dates.Tm, Float), Str] {
+    if x != x || x.abs() > 67767976233532799.0 { return Err("error converting number of seconds since epoch to datetime") }
+    let n = x.to_int()
+    let down = floor(x)
+    Ok((dates.from_seconds(n + (if local { dates.offset_at(self.zone(), n) } else { 0 })), x - down.to_float()))
+}
+
+fn listed(t: dates.Tm) -> List[value.V] { [t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday, t.yearday].map(|n| value.Int(n)) }
+
+fn fields(v: value.V, what: Str) -> Result[dates.Tm, Str] {
+    let mut ns = [1900, 0, 0, 0, 0, 0, 0, 0]
+    let xs = value.list_of(v) ?? []
+    for i in 0..<xs.len().min(8) {
+        let x = value.float(xs[i])
+        if !value.is_number(xs[i]) || x != x { return Err("{what} requires parsed datetime inputs") }
+        ns[i] = toward(xs[i]).max(-2147481748).min(2147483647)
+    }
+    Ok(dates.Tm { year: ns[0], month: ns[1], day: ns[2], hour: ns[3], minute: ns[4], second: ns[5], weekday: ns[6], yearday: ns[7] })
+}
+
+pub fn call(self: Lib, f: plan.Fn, v: value.V, xs: List[value.V]) -> Result[value.V, Str] {
+    match f {
+        Length => match v {
+            Null => Ok(value.Int(0)),
+            Bool(_) => Err("{named(v)} has no length"),
+            Int(n) => Ok(value.Int(n.abs())),
+            Num(x) => Ok(value.number(x.abs())),
+            Lit(s) => Ok(if s.starts_with("-") { Lit(s.slice(1, s.len())) } else { v }),
+            Str(s) => Ok(value.Int(width(s))),
+            _ => Ok(value.Int(value.count(v))),
+        },
+        Utf8Length => match v {
+            Str(s) => Ok(value.Int(s.len())),
+            _ => Err("{named(v)} only strings have UTF-8 byte length"),
+        },
+        Not => Ok(value.Bool(!value.truthy(v))),
+        Keys => keys(v, true),
+        KeysUnsorted => keys(v, false),
+        Add => sum(v),
+        Has => {
+            if let Str(s) = xs[0] && value.is_object(v) { return Ok(value.Bool(value.has(v, s))) }
+            if value.is_number(xs[0]) && value.is_list(v) {
+                let f = value.float(xs[0])
+                if f != f { return Ok(value.Bool(false)) }
+                let n = toward(xs[0])
+                return Ok(value.Bool(n >= 0 && n < value.count(v)))
+            }
+            Err("Cannot check whether {value.type_name(v)} has a {value.type_name(xs[0])} key")
+        },
+        Contains => Ok(value.Bool(contains(v, xs[0])?)),
+        Type => Ok(value.Str(value.type_name(v))),
+        Tostring => Ok(value.Str(tostring(v))),
+        Tojson => Ok(value.Str(out.json_text(v))),
+        Fromjson => match v {
+            Str(s) => parse(s),
+            _ => Err("{named(v)} cannot be parsed as JSON"),
+        },
+        Tonumber => {
+            if value.is_number(v) { return Ok(v) }
+            if let Str(s) = v && let Some(n) = number_text(s) { return Ok(n) }
+            Err("{named(v)} cannot be parsed as a number")
+        },
+        Toboolean => match v {
+            Bool(_) => Ok(v),
+            Str("true") => Ok(value.Bool(true)),
+            Str("false") => Ok(value.Bool(false)),
+            _ => Err("{named(v)} cannot be parsed as a boolean"),
+        },
+        Reverse => match v {
+            Null => Ok(value.Arr([])),
+            Str(s) => Ok(value.Str(s.chars().reverse().join(""))),
+            _ => match value.list_of(v) {
+                Some(ys) => Ok(value.Arr(ys.reverse())),
+                None => if value.is_object(v) && value.count(v) == 0 { Ok(value.Arr([])) } else { Err("Cannot index {value.type_name(v)} with number") },
+            },
+        },
+        Sort => own_order(plan.InOrder, v, "sorted"),
+        Unique => own_order(plan.Once, v, "sorted"),
+        Min => own_order(plan.Least, v, ""),
+        Max => own_order(plan.Most, v, ""),
+        Flatten => flatten(v, 1e9),
+        FlattenTo => flatten(v, value.float(xs[0])),
+        Join => {
+            let Some(ys) = value.list_of(v) else { return Err("Cannot iterate over {named(v)}") }
+            if ys.is_empty() { return Ok(value.Str("")) }
+            let sep = match xs[0] {
+                Str(s) => s,
+                Null => "",
+                _ => {
+                    if value.is_list(ys[0]) || value.is_object(ys[0]) { return both(value.Str(""), ys[0], "added") }
+                    let s = value.Str(if let Null = ys[0] { "" } else { tostring(ys[0]) })
+                    return if ys.len() == 1 { Ok(s) } else { both(s, xs[0], "added") }
+                },
+            }
+            let mut s = ""
+            for i in 0..<ys.len() {
+                if i > 0 { s = s + sep }
+                match ys[i] {
+                    Null => {},
+                    Str(t) => { s = s + t },
+                    _ => {
+                        if value.is_list(ys[i]) || value.is_object(ys[i]) { return both(value.Str(s), ys[i], "added") }
+                        s = s + out.json_text(ys[i])
+                    },
+                }
+            }
+            Ok(value.Str(s))
+        },
+        Split => {
+            if let Str(s) = v && let Str(by) = xs[0] { return Ok(split(s, by)) }
+            Err("split input and separator must be strings")
+        },
+        Startswith => {
+            if let Str(s) = v && let Str(t) = xs[0] { return Ok(value.Bool(s.starts_with(t))) }
+            Err("startswith() requires string inputs")
+        },
+        Endswith => {
+            if let Str(s) = v && let Str(t) = xs[0] { return Ok(value.Bool(s.ends_with(t))) }
+            Err("endswith() requires string inputs")
+        },
+        Ltrimstr | Rtrimstr | Trimstr => {
+            let Str(s) = v else { return Err("{if f == plan.Rtrimstr { "endswith" } else { "startswith" }}() requires string inputs") }
+            let Str(t) = xs[0] else { return Err("{if f == plan.Rtrimstr { "endswith" } else { "startswith" }}() requires string inputs") }
+            let mut s = s
+            if f != plan.Rtrimstr && s.starts_with(t) { s = s.slice(t.len(), s.len()) }
+            if f != plan.Ltrimstr && s.ends_with(t) { s = s.slice(0, s.len() - t.len()) }
+            Ok(value.Str(s))
+        },
+        Trim => trimmed(v, true, true),
+        Ltrim => trimmed(v, true, false),
+        Rtrim => trimmed(v, false, true),
+        Down | Up => {
+            let Str(s) = v else { return Err("explode input must be a string") }
+            Ok(value.Str(if match f {
+                Down => true,
+                _ => false,
+            } { s.to_lower() } else { s.to_upper() }))
+        },
+        Explode => {
+            let Str(s) = v else { return Err("explode input must be a string") }
+            Ok(value.Arr(s.chars().map(|c| value.Int(code(c)))))
+        },
+        Implode => {
+            let Some(ys) = value.list_of(v) else { return Err("implode input must be an array") }
+            let mut s = ""
+            for y in ys {
+                let x = value.float(y)
+                if !value.is_number(y) || x != x { return Err("{named(y)} can't be imploded, unicode codepoint needs to be numeric") }
+                let c = toward(y)
+                s = s + if c < 0 || c > 0x10ffff || c >= 0xd800 && c < 0xe000 { 0xfffd } else { c }.to_char()
+            }
+            Ok(value.Str(s))
+        },
+        ToEntries => {
+            let mut es: List[value.V] = []
+            if let Some(ys) = value.list_of(v) {
+                for i in 0..<ys.len() { es.push(value.Obj([value.F { k: "key", v: value.Int(i) }, value.F { k: "value", v: ys[i] }])) }
+            } else if value.is_object(v) {
+                for m in value.members(v) { es.push(value.Obj([value.F { k: "key", v: value.Str(m.k) }, value.F { k: "value", v: m.v }])) }
+            } else { return Err("{named(v)} has no keys") }
+            Ok(value.Arr(es))
+        },
+        FromEntries => from_entries(v),
+        GetPath => match value.list_of(xs[0]) {
+            Some(ks) => getpath(v, ks),
+            None => Err("Path must be specified as an array"),
+        },
+        SetPath => match value.list_of(xs[0]) {
+            Some(ks) => setpath(v, ks, 0, xs[1]),
+            None => Err("Path must be specified as an array"),
+        },
+        DelPaths => match value.list_of(xs[0]) {
+            Some(ps) => delete(v, ps),
+            None => Err("Paths must be specified as an array"),
+        },
+        Transpose => {
+            let rows = (value.list_of(v) ?? []).map(|r| value.list_of(r) ?? [])
+            let mut most = 0
+            for r in rows { most = most.max(r.len()) }
+            let mut all: List[value.V] = []
+            for i in 0..<most { all.push(value.Arr(rows.map(|r| r.get(i) ?? value.Null))) }
+            Ok(value.Arr(all))
+        },
+        Indices | Index | Rindex => {
+            if let Null = v { return Ok(value.Null) }
+            let at = match (v, xs[0]) {
+                (Str(s), Str(t)) => value.Arr(found(s, t)),
+                _ => {
+                    if value.is_list(v) {
+                        if value.is_list(xs[0]) { indices(v, xs[0]) } else { indices(v, value.Arr([xs[0]])) }
+                    } else { index(v, xs[0])? }
+                },
+            }
+            if f == plan.Indices { return Ok(at) }
+            let all = value.list_of(at) ?? []
+            Ok((if f == plan.Index { all.first() } else { all.last() }) ?? value.Null)
+        },
+        Bsearch => {
+            let Some(ys) = value.list_of(v) else { return Err("{named(v)} cannot be searched from") }
+            let mut lo = 0
+            let mut hi = ys.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let c = value.compare(ys[mid], xs[0])
+                if c == 0 { return Ok(value.Int(mid)) }
+                if c < 0 { lo = mid + 1 } else { hi = mid }
+            }
+            Ok(value.Int(-1 - lo))
+        },
+        Format => match xs[0] {
+            Str(s) => format(s, v),
+            _ => Err("{named(xs[0])} is not a valid format"),
+        },
+        Floor => rounded(v, 0),
+        Ceil => rounded(v, 1),
+        Round => rounded(v, 2),
+        Trunc => rounded(v, 3),
+        Nearbyint => rounded(v, 4),
+        Sqrt => Ok(value.number((want(v)?).sqrt())),
+        Fabs => Ok(value.number((want(v)?).abs())),
+        Abs => match v {
+            Int(n) => Ok(value.Int(n.abs())),
+            Num(x) => Ok(if x < 0.0 { value.number(x.abs()) } else { v }),
+            Lit(s) => Ok(if s.starts_with("-") { value.negated(v) } else { v }),
+            Null | Bool(_) => Err("{named(v)} cannot be negated"),
+            _ => Ok(v),
+        },
+        Pow => {
+            let x = want(xs[0])?
+            let y = want(xs[1])?
+            Ok(value.number(maths.pow(x, y)))
+        },
+        C(name) => c_math(name, v, xs),
+        Fma => Ok(value.number(maths.fma(want(xs[0])?, want(xs[1])?, want(xs[2])?))),
+        Nan => Ok(value.Num(0.0 / 0.0)),
+        Infinite => Ok(value.Num(1.0 / 0.0)),
+        IsNan => {
+            let x = want(v)?
+            Ok(value.Bool(x != x))
+        },
+        IsInfinite => {
+            let x = want(v)?
+            Ok(value.Bool(x == x && x - x != 0.0))
+        },
+        IsNormal => {
+            let x = want(v)?
+            Ok(value.Bool(x - x == 0.0 && x.abs() >= 2.2250738585072014e-308))
+        },
+        Fmin | Fmax => {
+            let a = want(xs[0])?
+            let b = want(xs[1])?
+            if a != a || b != b {
+                return Ok(value.number(if a != a { b } else { a }))
+            }
+            Ok(value.number(if (a < b) == (f == plan.Fmin) { a } else { b }))
+        },
+        Now => Ok(value.Num((self.clock.now_ns() / 1ns).to_float() / 1000000000.0)),
+        Debug => {
+            self.err.write("[\"DEBUG:\"," + out.json_text(v) + "]\n")
+            Ok(v)
+        },
+        Stderr => {
+            self.err.write(tostring(v))
+            Ok(v)
+        },
+        Toarray => Ok(if value.is_list(v) { v } else { value.Arr([v]) }),
+        InputLine => Ok(value.Int(0)),
+        EnvAll => Err("this tool cannot list the environment: name the variable, as in $ENV.HOME"),
+        Env => match xs[0] {
+            Str(s) => Ok(if let Some(t) = self.env.get(s) { value.Str(t) } else { value.Null }),
+            k => Err("Cannot index object with {value.type_name(k)}"),
+        },
+        Modulemeta => {
+            let Str(s) = v else { return Err("modulemeta input module name must be a string") }
+            self.load.meta(s)
+        },
+        Builtins => Ok(value.Arr(plan.builtins().map(|s| value.Str(s)))),
+        Gmtime | Localtime => {
+            let what = if f == plan.Gmtime { "gmtime" } else { "localtime" }
+            if !value.is_number(v) { return Err("{what}() requires numeric inputs") }
+            let (t, part) = self.broken(value.float(v), f == plan.Localtime)?
+            let mut xs = listed(t)
+            if part != 0.0 { xs[5] = value.number(t.second.to_float() + part) }
+            Ok(value.Arr(xs))
+        },
+        Mktime => {
+            if !value.is_list(v) { return Err("mktime requires array inputs") }
+            Ok(value.int(dates.seconds(fields(v, "mktime")?)))
+        },
+        Strftime | Strflocaltime => {
+            let what = if f == plan.Strftime { "strftime/1" } else { "strflocaltime/1" }
+            let local = f == plan.Strflocaltime
+            if !value.is_number(v) && !value.is_list(v) { return Err("{what} requires parsed datetime inputs") }
+            let Str(form) = xs[0] else { return Err("{what} requires a string format") }
+            let t = if value.is_number(v) { (self.broken(value.float(v), local)?).0 } else { dates.from_seconds(dates.seconds(fields(v, what)?)) }
+            Ok(value.Str(dates.write(t, self.zone(), local, form)))
+        },
+        Strptime => {
+            if let Str(s) = v && let Str(form) = xs[0] {
+                return match dates.read(s, form, self.zone()) {
+                    Some(t) => Ok(value.Arr(listed(t))),
+                    None => Err("date \"{s}\" does not match format \"{form}\""),
+                }
+            }
+            Err("strptime/1 requires string inputs and arguments")
+        },
+        _ => Err("this function is not in the prototype yet"),
+    }
+}
+
+// All the values in a text.
+pub fn values(s: Str) -> Result[List[value.V], Str] {
+    let b = tape.padded(s)
+    let r = tape.read(b, tape.mark(b), s.len(), true, 10000)
+    if r.wrong != "" { return Err(wrong.message(b, s.len())) }
+    let d = [value.Doc { b, t: r.tape }]
+    Ok(r.roots.map(|i| value.at(d, i)))
+}

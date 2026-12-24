@@ -1,0 +1,507 @@
+// Writes a changed YAML document by changing its text, so that comments,
+// quotes, blank lines and the order of keys stay as they were.
+//
+// The text is read by lines and indentation, which is less than all of YAML.
+// So `patch` reads its own result back: when that is not the value asked for,
+// or anything looks odd, there is no patch and the caller writes the value anew.
+use feed
+use json
+use value
+use yaml
+
+// `new` in the words of `text`, whose value is `old`. The first part is what
+// stands before the document: its comments and a `---`.
+pub fn patch(text: Str, old: value.V, new: value.V) -> Option[(Str, Str)] {
+    if text.contains("\r") || text.contains("\t") { return None }
+    let mut ls = text.split("\n")
+    if ls.len() > 0 && ls[ls.len() - 1] == "" {
+        let _ = ls.pop()
+    }
+    let mut lead: List[Str] = []
+    for i in 0..<ls.len() {
+        if blank(ls[i]) || comment(ls[i]) { continue }
+        if ls[i] == "---" || ls[i].starts_with("--- #") {
+            lead = ls.take(i + 1)
+            ls = ls.skip(i + 1)
+        } else if ls[i].starts_with("---") { return None }
+        break
+    }
+    if ls.any(|l| l == "..." || l.starts_with("%")) { return None }
+    let before = lines(lead)
+    if same(old, new) { return Some((before, lines(ls))) }
+    let mut out: Option[List[Str]] = None
+    if kin(old, new) { out = block(ls, old, new) } else {
+        // a part of the document, as it stands there
+        let mut left = 2000
+        out = part_of(ls, old, new, mut left)
+    }
+    let Some(out) = out else { return None }
+    let s = lines(out)
+    match yaml.parse_all(s) {
+        Ok([n]) => if same(feed.from_yaml(n), new) { Some((before, s)) } else { None },
+        _ => None,
+    }
+}
+
+fn lines(ls: List[Str]) -> Str {
+    if ls.is_empty() { "" } else { ls.join("\n") + "\n" }
+}
+
+// The same, down to the order of keys.
+fn same(a: value.V, b: value.V) -> Bool {
+    if let Some(xs) = value.list_of(a) {
+        let Some(ys) = value.list_of(b) else { return false }
+        if xs.len() != ys.len() { return false }
+        for i in 0..<xs.len() {
+            if !same(xs[i], ys[i]) { return false }
+        }
+        return true
+    }
+    if value.is_object(a) {
+        if !value.is_object(b) { return false }
+        let xs = value.members(a)
+        let ys = value.members(b)
+        if xs.len() != ys.len() { return false }
+        for i in 0..<xs.len() {
+            if xs[i].k != ys[i].k || !same(xs[i].v, ys[i].v) { return false }
+        }
+        return true
+    }
+    value.same_value(a, b)
+}
+
+// Is `new` the same thing as `old` with changes, rather than something else?
+fn kin(old: value.V, new: value.V) -> Bool {
+    if value.is_object(old) && value.is_object(new) {
+        let ks = value.members(new)
+        let mut n = 0
+        for f in value.members(old) {
+            if value.has(new, f.k) { n = n + 1 }
+        }
+        return n > 0 && (n == value.count(old) || n * 2 > ks.len())
+    }
+    if let Some(xs) = value.list_of(old) && let Some(ys) = value.list_of(new) {
+        return xs.len() == ys.len() || xs.any(|x| ys.any(|y| same(x, y)))
+    }
+    false
+}
+
+// ---------- lines ----------
+
+fn indent(l: Str) -> Int {
+    let b = l.to_bytes()
+    let mut n = 0
+    while n < b.len() && b[n] == 32 { n = n + 1 }
+    n
+}
+
+fn blank(l: Str) -> Bool { l.trim() == "" }
+
+fn comment(l: Str) -> Bool { l.trim().starts_with("#") }
+
+fn dash(l: Str, at: Int) -> Bool { l.slice(at, l.len()) == "-" || l.slice(at, l.len()).starts_with("- ") }
+
+fn spaces(n: Int) -> Str { bytes_of(32, n).to_str() }
+
+// An entry of a mapping or an item of a list.
+struct Part {
+    // blank lines and comments that stand apart, then the comments right above
+    apart: List[Str],
+    above: List[Str],
+    body: List[Str],
+}
+
+struct Parts {
+    at: Int,
+    // before the first, and after the last
+    before: List[Str],
+    parts: List[Part],
+    after: List[Str],
+}
+
+fn split(ls: List[Str], list: Bool) -> Option[Parts] {
+    let Some(first) = ls.find(|l| !blank(l) && !comment(l)) else { return None }
+    let at = indent(first)
+    let mut r = Parts { at, before: [], parts: [], after: [] }
+    let mut gap: List[Str] = []
+    for l in ls {
+        let n = r.parts.len()
+        if blank(l) || comment(l) && (n == 0 || indent(l) <= at) {
+            gap.push(l)
+            continue
+        }
+        let i = indent(l)
+        if i < at { return None }
+        if i == at && dash(l, at) == list {
+            // comments with no blank line between belong to what is below them
+            let mut k = gap.len()
+            while k > 0 && !blank(gap[k - 1]) { k = k - 1 }
+            let apart = gap.take(k)
+            if n == 0 { r.before = apart }
+            r.parts.push(Part { apart: if n == 0 { [] } else { apart }, above: gap.skip(k), body: [l] })
+            gap = []
+            continue
+        }
+        if n == 0 || i == at && !dash(l, at) && !comment(l) { return None }
+        for g in gap { r.parts[n - 1].body.push(g) }
+        gap = []
+        r.parts[n - 1].body.push(l)
+    }
+    r.after = gap
+    Some(r)
+}
+
+// Just after the colon of the key at `at`.
+fn key_end(l: Str, at: Int) -> Option[Int] {
+    let b = l.to_bytes()
+    let n = b.len()
+    let mut i = at
+    if i >= n || b[i] == 63 || b[i] == 38 || b[i] == 33 || b[i] == 42 { return None }
+    if b[i] == 34 || b[i] == 39 {
+        let q = b[i]
+        i = i + 1
+        while i < n && b[i] != q {
+            i = i + (if b[i] == 92 && q == 34 { 2 } else { 1 })
+        }
+        i = i + 1
+        return if i < n && b[i] == 58 { Some(i + 1) } else { None }
+    }
+    while i < n {
+        if b[i] == 58 && (i + 1 == n || b[i + 1] == 32) { return Some(i + 1) }
+        if b[i] == 35 && b[i - 1] == 32 { return None }
+        i = i + 1
+    }
+    None
+}
+
+// What follows a key or a dash: the value, and the spaces and comment after it.
+fn cut(s: Str) -> (Str, Str) {
+    let b = s.to_bytes()
+    let n = b.len()
+    let mut q = 0
+    let mut i = 0
+    let mut end = n
+    while i < n {
+        let c = b[i]
+        if q != 0 {
+            if c == 92 && q == 34 { i = i + 1 } else if c == q { q = 0 }
+        } else if (c == 34 || c == 39) && (i == 0 || b[i - 1] == 32 || b[i - 1] == 91 || b[i - 1] == 123 || b[i - 1] == 44) { q = c } else if c == 35 && (i == 0 || b[i - 1] == 32) {
+            end = i
+            break
+        }
+        i = i + 1
+    }
+    let v = s.slice(0, end).trim()
+    if v == "" {
+        return ("", if end < n { " " + s.slice(end, n) } else { "" })
+    }
+    let from = s.index_of(v) ?? 0
+    (v, if end < n { s.slice(from + v.len(), n) } else { "" })
+}
+
+// ---------- values ----------
+
+fn whole(v: value.V) -> Bool { value.is_list(v) || value.is_object(v) }
+
+// A value on one line, if it can be, with the quotes that `was` had.
+fn inline(v: value.V, was: Str, old: value.V) -> Option[Str] {
+    if whole(v) {
+        if value.count(v) == 0 {
+            return Some(if value.is_list(v) { "[]" } else { "\{}" })
+        }
+        if !was.starts_with("[") && !was.starts_with("\{") { return None }
+        // an empty one says nothing about how to write a full one
+        if value.count(old) == 0 { return None }
+        let s = reflow(v, was, old)
+        return if s.len() > 100 && s.len() > was.len() { None } else { Some(s) }
+    }
+    if let Str(s) = v {
+        if was.starts_with("\"") { return Some(json.stringify(json.Str(s))) }
+        if s.contains("\n") { return None }
+        if was.starts_with("'") { return Some("'" + s.replace("'", "''") + "'") }
+    }
+    Some(yaml.stringify(feed.to_yaml(v)).trim())
+}
+
+// `v` on one line, with the parts it shares with `old` as `was` has them.
+fn reflow(v: value.V, was: Str, old: value.V) -> Str {
+    let ps = pieces(was)
+    if ps.len() != value.count(old) { return flow(v) }
+    if let Some(xs) = value.list_of(old) && let Some(ys) = value.list_of(v) {
+        let mut out: List[Str] = []
+        let mut at = 0
+        for y in ys {
+            let mut k = at
+            while k < xs.len() && !same(xs[k], y) { k = k + 1 }
+            if k < xs.len() {
+                out.push(ps[k])
+                at = k + 1
+            } else { out.push(flow(y)) }
+        }
+        return "[" + out.join(", ") + "]"
+    }
+    if value.is_object(old) && value.is_object(v) {
+        let xs = value.members(old)
+        let mut out: List[Str] = []
+        for f in value.members(v) {
+            let t = flow(value.Str(f.k)) + ": " + flow(f.v)
+            let mut k = 0
+            while k < xs.len() && !(xs[k].k == f.k && same(xs[k].v, f.v)) { k = k + 1 }
+            out.push(if k < xs.len() { ps[k] } else { t })
+        }
+        return "\{" + out.join(", ") + "}"
+    }
+    flow(v)
+}
+
+// The texts between the commas of a list or mapping on one line.
+fn pieces(s: Str) -> List[Str] {
+    let b = s.to_bytes()
+    let mut out: List[Str] = []
+    let mut deep = 0
+    let mut q = 0
+    let mut from = 1
+    let mut i = 1
+    while i < b.len() {
+        let c = b[i]
+        if q != 0 {
+            if c == 92 && q == 34 { i = i + 1 } else if c == q { q = 0 }
+        } else if (c == 34 || c == 39) && s.slice(from, i).trim() == "" || (c == 34 || c == 39) && b[i - 1] == 32 { q = c } else if c == 91 || c == 123 { deep = deep + 1 } else if deep > 0 && (c == 93 || c == 125) { deep = deep - 1 } else if deep == 0 && (c == 44 || i + 1 == b.len()) {
+            out.push(s.slice(from, i).trim())
+            from = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn flow(v: value.V) -> Str {
+    if let Some(xs) = value.list_of(v) { return "[" + xs.map(flow).join(", ") + "]" }
+    if value.is_object(v) { return "\{" + value.members(v).map(|f| flow(value.Str(f.k)) + ": " + flow(f.v)).join(", ") + "}" }
+    if let Str(s) = v {
+        let t = yaml.stringify(yaml.Str(s)).trim()
+        if s.contains("\n") || !t.starts_with("\"") && !t.starts_with("'") && [",", "[", "]", "\{", "}", "#", ":"].any(|c| s.contains(c)) { return json.stringify(json.Str(s)) }
+        return t
+    }
+    yaml.stringify(feed.to_yaml(v)).trim()
+}
+
+// `v` written anew after `head`, a key with its colon or a dash.
+fn anew(at: Int, head: Str, note: Str, v: value.V) -> List[Str] {
+    if let Some(s) = inline(v, "", value.Null) { return [head + " " + s + note] }
+    let key = head.ends_with(":")
+    let t = yaml.stringify(if key { yaml.Map([yaml.Pair { key: yaml.Str("k"), value: feed.to_yaml(v) }]) } else { yaml.Seq([feed.to_yaml(v)]) })
+    let mut ls = t.split("\n")
+    if ls[ls.len() - 1] == "" {
+        let _ = ls.pop()
+    }
+    let mut out: List[Str] = []
+    for i in 0..<ls.len() {
+        if i == 0 {
+            out.push(head + ls[0].slice(if key { 2 } else { 1 }, ls[0].len()) + (if key { note } else { "" }))
+        } else if ls[i] == "" { out.push("") } else { out.push(spaces(at) + ls[i]) }
+    }
+    out
+}
+
+// ---------- changes ----------
+
+fn block(ls: List[Str], old: value.V, new: value.V) -> Option[List[Str]] {
+    if value.count(new) == 0 || value.count(old) == 0 { return None }
+    if value.is_object(old) && value.is_object(new) { return mapping(ls, value.members(old), value.members(new)) }
+    if let Some(xs) = value.list_of(old) && let Some(ys) = value.list_of(new) { return items(ls, xs, ys) }
+    None
+}
+
+fn copy(p: Part, body: List[Str], mut out: List[Str]) {
+    for l in p.apart { out.push(l) }
+    for l in p.above { out.push(l) }
+    for l in body { out.push(l) }
+}
+
+// Comments that stood apart, above something that is gone.
+fn left(p: Part, mut out: List[Str]) {
+    if p.apart.any(comment) {
+        for l in p.apart { out.push(l) }
+    }
+}
+
+fn mapping(ls: List[Str], old: List[value.F], new: List[value.F]) -> Option[List[Str]] {
+    let Some(p) = split(ls, false) else { return None }
+    if p.parts.len() != old.len() { return None }
+    let mut place: Map[Str, Int] = map()
+    for i in 0..<old.len() { place[old[i].k] = i }
+    let mut kept: Map[Str, Int] = map()
+    for f in new { kept[f.k] = 1 }
+    let mut out = p.before
+    for f in new {
+        match place.get(f.k) {
+            Some(i) => {
+                let mut j = i
+                while j > 0 && !kept.contains(old[j - 1].k) { j = j - 1 }
+                while j < i {
+                    left(p.parts[j], mut out)
+                    j = j + 1
+                }
+                let q = p.parts[i]
+                if same(old[i].v, f.v) { copy(q, q.body, mut out) } else {
+                    let l = q.body[0]
+                    let Some(e) = key_end(l, p.at) else { return None }
+                    let Some(b) = after(q.body, p.at, l.slice(0, e), l.slice(e, l.len()), old[i].v, f.v) else { return None }
+                    copy(q, b, mut out)
+                }
+            },
+            None => {
+                for l in anew(p.at, spaces(p.at) + key(f.k), "", f.v) { out.push(l) }
+            },
+        }
+    }
+    for l in p.after { out.push(l) }
+    Some(out)
+}
+
+fn key(k: Str) -> Str { yaml.stringify(yaml.Str(k)).trim() + ":" }
+
+// The lines of an entry with its value changed.
+fn after(body: List[Str], at: Int, head: Str, rest: Str, old: value.V, new: value.V) -> Option[List[Str]] {
+    let (was, note) = cut(rest)
+    if was.starts_with("&") || was.starts_with("!") || was.starts_with("*") { return None }
+    let below = body.skip(1)
+    if was == "" {
+        if whole(old) && let Some(b) = block(below, old, new) { return Some([body[0]] + b) }
+        return Some(anew(at, head, note, new))
+    }
+    if below.all(|l| blank(l) || comment(l)) {
+        if let Some(s) = inline(new, was, old) {
+            // the value may have more than one space before it
+            let from = rest.index_of(was) ?? 1
+            return Some([head + rest.slice(0, from) + s + note] + below)
+        }
+        return Some(anew(at, head, note, new) + below)
+    }
+    // a text over several lines
+    Some(anew(at, head, "", new))
+}
+
+fn items(ls: List[Str], old: List[value.V], new: List[value.V]) -> Option[List[Str]] {
+    let Some(p) = split(ls, true) else { return None }
+    if p.parts.len() != old.len() { return None }
+    // the item that each new one was, -1 for none
+    let mut from: List[Int] = []
+    let (n, m) = (old.len(), new.len())
+    let mut lo = 0
+    while lo < n && lo < m && same(old[lo], new[lo]) { lo = lo + 1 }
+    let mut tail = 0
+    while tail < n - lo && tail < m - lo && same(old[n - 1 - tail], new[m - 1 - tail]) { tail = tail + 1 }
+    for j in 0..<lo { from.push(j) }
+    let mut i = lo
+    let hi = n - tail
+    for j in lo..<m - tail {
+        if n == m {
+            from.push(j)
+            continue
+        }
+        let mut k = i
+        while k < hi && !same(old[k], new[j]) { k = k + 1 }
+        if k == hi {
+            // or the one with its name
+            k = i
+            while k < hi && !named(old[k], new[j]) { k = k + 1 }
+        }
+        if k < hi {
+            from.push(k)
+            i = k + 1
+        } else { from.push(-1) }
+    }
+    for j in m - tail..<m { from.push(j - m + n) }
+    let mut out = p.before
+    let mut last = -1
+    for j in 0..<m {
+        let i = from[j]
+        if i < 0 {
+            for l in anew(p.at, spaces(p.at) + "-", "", new[j]) { out.push(l) }
+            continue
+        }
+        for k in last + 1..<i { left(p.parts[k], mut out) }
+        last = i
+        let q = p.parts[i]
+        if same(old[i], new[j]) { copy(q, q.body, mut out) } else {
+            let Some(b) = item(q.body, p.at, old[i], new[j]) else { return None }
+            copy(q, b, mut out)
+        }
+    }
+    for l in p.after { out.push(l) }
+    Some(out)
+}
+
+fn named(a: value.V, b: value.V) -> Bool {
+    if !value.is_object(a) || !value.is_object(b) { return false }
+    let k = "name"
+    value.has(a, k) && value.has(b, k) && same(value.get(a, k, value.needle(k)), value.get(b, k, value.needle(k)))
+}
+
+fn item(body: List[Str], at: Int, old: value.V, new: value.V) -> Option[List[Str]] {
+    let l = body[0]
+    let rest = l.slice(at + 1, l.len())
+    let (was, _) = cut(rest)
+    let compact = whole(old) && was != "" && !was.starts_with("[") && !was.starts_with("\{")
+    if compact {
+        // the item's first line, with its dash as a space
+        let to = at + 1 + indent(rest)
+        if let Some(b) = block([spaces(to) + l.slice(to, l.len())] + body.skip(1), old, new) {
+            if b.is_empty() || b[0].len() <= to || indent(b[0]) != to { return None }
+            return Some([l.slice(0, to) + b[0].slice(to, b[0].len())] + b.skip(1))
+        }
+        return Some(anew(at, spaces(at) + "-", "", new))
+    }
+    after(body, at, l.slice(0, at + 1), rest, old, new)
+}
+
+// The lines of the first part of `old` that is `new`, moved to the left.
+fn part_of(ls: List[Str], old: value.V, new: value.V, mut left: Int) -> Option[List[Str]] {
+    if !whole(new) || value.count(new) == 0 || value.count(old) == 0 { return None }
+    let list = value.is_list(old)
+    let vs = value.list_of(old) ?? value.members(old).map(|f| f.v)
+    if !vs.any(whole) { return None }
+    let Some(p) = split(ls, list) else { return None }
+    if p.parts.len() != vs.len() { return None }
+    for i in 0..<vs.len() {
+        left = left - 1
+        if left < 0 { return None }
+        if !whole(vs[i]) { continue }
+        let b = p.parts[i].body
+        let l = b[0]
+        let mut to = at_value(l, p.at, list)
+        let (was, _) = cut(l.slice(to, l.len()))
+        let mut inner = b.skip(1)
+        if was != "" {
+            if !list || was.starts_with("[") || was.starts_with("\{") || was.starts_with("&") { continue }
+            to = to + indent(l.slice(to, l.len()))
+            inner = [spaces(to) + l.slice(to, l.len())] + inner
+        }
+        if same(vs[i], new) {
+            let Some(first) = inner.find(|l| !blank(l) && !comment(l)) else { return None }
+            let n = indent(first)
+            let head = if list { p.parts[i].above.map(|l| l.trim()) } else { [] }
+            return Some(head + inner.map(|l| if indent(l) >= n { l.slice(n, l.len()) } else { l.trim() }))
+        }
+        if let Some(r) = part_of(inner, vs[i], new, mut left) { return Some(r) }
+    }
+    None
+}
+
+fn at_value(l: Str, at: Int, list: Bool) -> Int {
+    if list { at + 1 } else { key_end(l, at) ?? l.len() }
+}
+
+test "edits" {
+    let text = "# top\n\n# name\nname: web   # n\nq: 'x'\nspec:\n  n: 3 # three\n  list:\n    # first\n    - name: a\n      args: [a, \"b\"] # args\n\n    # second\n    - name: b\n  text: |\n    # no comment\n    hi\n# end\n"
+    let Ok([n]) = yaml.parse_all(text) else { panic("yaml") }
+    let old = feed.from_yaml(n)
+    let mut new = old
+    new.set("q", value.Str("it's"))
+    let Some((_, a)) = patch(text, old, new) else { panic("no patch") }
+    assert_eq(a, text.replace("'x'", "'it''s'"))
+    let Some((_, b)) = patch(text, old, old) else { panic("no patch") }
+    assert_eq(b, text)
+}

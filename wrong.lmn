@@ -1,0 +1,189 @@
+// What jq says about a text that is not JSON. The reader of `tape` only
+// finds that something is wrong; this goes over the text once more, a byte
+// at a time as jq does, for its words and its place.
+use tape
+
+enum Open {
+    Array(Int),
+    Object(Int),
+    // a key whose value comes next
+    Key,
+}
+
+struct State {
+    b: Bytes,
+    open: List[Open],
+    // the value read last, not yet put anywhere: 0 none, 1 a string, 2 another
+    held: Int,
+    // where the number or word being read starts, -1 for none
+    from: Int,
+}
+
+// The message for the first thing wrong in `b` up to `end`, "" for none.
+pub fn message(b: Bytes, end: Int) -> Str {
+    let mut s = State { b, open: [], held: 0, from: -1 }
+    let mut line = 1
+    let mut column = 0
+    let mut i = 0
+    if end > 0 && b[0] == 0xef {
+        if end < 3 || b[1] != 0xbb || b[2] != 0xbf { return "Malformed BOM" }
+        i = 3
+    }
+    // where the string being read starts, -1 for none
+    let mut quote = -1
+    while i < end {
+        let c = b[i]
+        column = column + 1
+        if c == 10 {
+            line = line + 1
+            column = 0
+        }
+        let mut e = ""
+        if quote >= 0 {
+            if c == 92 && i + 1 < end {
+                i = i + 1
+                column = column + 1
+                if b[i] == 10 {
+                    line = line + 1
+                    column = 0
+                }
+            } else if c == 34 {
+                e = text(b, quote, i)
+                quote = -1
+                if e == "" { e = value(mut s, 1) }
+            }
+        } else if c == 34 {
+            e = word(mut s, i)
+            quote = i + 1
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            e = word(mut s, i)
+        } else if c == 44 || c == 58 || c | 32 == 123 || c | 32 == 125 {
+            e = word(mut s, i)
+            if e == "" { e = sign(mut s, c) }
+        } else if s.from < 0 { s.from = i }
+        if e != "" { return "{e} at line {line}, column {column}" }
+        if s.open.is_empty() { s.held = 0 }
+        i = i + 1
+    }
+    let e = if quote >= 0 { "Unfinished string" } else {
+        let w = word(mut s, end)
+        if w == "" && !s.open.is_empty() { "Unfinished JSON term" } else { w }
+    }
+    if e == "" { "" } else { "{e} at EOF at line {line}, column {column}" }
+}
+
+fn value(mut s: State, kind: Int) -> Str {
+    if s.held != 0 { return "Expected separator between values" }
+    s.held = kind
+    ""
+}
+
+// The end of a number or a word.
+fn word(mut s: State, i: Int) -> Str {
+    if s.from < 0 { return "" }
+    let w = s.b.slice(s.from, i).to_str()
+    let c = s.b[s.from]
+    s.from = -1
+    if c == 39 { return "Invalid string literal; expected \", but got '" }
+    let known = if c == 116 { "true" } else if c == 102 { "false" } else if c == 110 && w.starts_with("nu") { "null" } else { "" }
+    if known != "" {
+        if w != known { return "Invalid literal" }
+    } else if !tape.numeric(w) { return "Invalid numeric literal" }
+    value(mut s, 2)
+}
+
+fn sign(mut s: State, c: Int) -> Str {
+    let top = s.open.len() - 1
+    match c {
+        91 | 123 => {
+            if s.held != 0 { return "Expected separator between values" }
+            if s.open.len() >= 10000 { return "Exceeds depth limit for parsing" }
+            s.open.push(if c == 91 { Array(0) } else { Object(0) })
+        },
+        58 => {
+            if s.held == 0 { return "Expected string key before ':'" }
+            let Some(Object(_)) = s.open.last() else { return "':' not as part of an object" }
+            if s.held != 1 { return "Object keys must be strings" }
+            s.open.push(Key)
+            s.held = 0
+        },
+        44 => {
+            if s.held == 0 { return "Expected value before ','" }
+            match s.open.last() {
+                None => { return "',' not as part of an object or array" },
+                Some(Array(n)) => { s.open[top] = Array(n + 1) },
+                Some(Key) => { member(mut s) },
+                Some(Object(_)) => { return "Objects must consist of key:value pairs" },
+            }
+            s.held = 0
+        },
+        93 => {
+            let Some(Array(n)) = s.open.last() else { return "Unmatched ']'" }
+            if s.held == 0 && n > 0 { return "Expected another array element" }
+            s.open.truncate(top)
+            s.held = 2
+        },
+        _ => {
+            if s.open.is_empty() { return "Unmatched '\}'" }
+            if s.held != 0 {
+                let Some(Key) = s.open.last() else { return "Objects must consist of key:value pairs" }
+                member(mut s)
+            } else {
+                let Some(Object(n)) = s.open.last() else { return "Unmatched '\}'" }
+                if n > 0 { return "Expected another key-value pair" }
+            }
+            s.open.truncate(s.open.len() - 1)
+            s.held = 2
+        },
+    }
+    ""
+}
+
+fn member(mut s: State) {
+    s.open.truncate(s.open.len() - 1)
+    let top = s.open.len() - 1
+    if let Object(n) = s.open[top] { s.open[top] = Object(n + 1) }
+}
+
+fn four(b: Bytes, i: Int, end: Int) -> Int {
+    if i + 4 > end { return -1 }
+    let mut n = 0
+    for k in 0..<4 {
+        let d = tape.nibble(b[i + k])
+        if d < 0 { return -1 }
+        n = n * 16 + d
+    }
+    n
+}
+
+fn text(b: Bytes, from: Int, end: Int) -> Str {
+    let mut i = from
+    while i < end {
+        if b[i] < 32 { return "Invalid string: control characters from U+0000 through U+001F must be escaped" }
+        if b[i] != 92 {
+            i = i + 1
+            continue
+        }
+        let e = b[i + 1]
+        i = i + 2
+        if e == 117 {
+            let n = four(b, i, end)
+            if n < 0 { return "Invalid \\uXXXX escape" }
+            i = i + 4
+            if n >= 0xd800 && n < 0xdc00 {
+                let m = if i + 6 <= end && b[i] == 92 && b[i + 1] == 117 { four(b, i + 2, end) } else { -1 }
+                if m < 0xdc00 || m > 0xdfff { return "Invalid \\uXXXX\\uXXXX surrogate pair escape" }
+                i = i + 6
+            }
+        } else if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 { return "Invalid escape" }
+    }
+    ""
+}
+
+test "what is wrong" {
+    let say = |s: Str| message(tape.padded(s), s.len())
+    assert_eq(say("[1,2] nan"), "")
+    assert_eq(say("[1,]"), "Expected another array element at line 1, column 4")
+    assert_eq(say("\{\"a\":1"), "Unfinished JSON term at EOF at line 1, column 6")
+    assert_eq(say("[1 2]"), "Expected separator between values at line 1, column 5")
+}

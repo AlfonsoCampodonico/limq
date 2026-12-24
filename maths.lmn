@@ -1,0 +1,691 @@
+// C's maths functions, which Limen's library does not have. They are worked
+// out with twice the digits of a Float and rounded once at the end, so the
+// results are as close as a Float can be but for rare ties.
+use bigint
+
+// The sum of two Floats, the second below the last digit of the first.
+struct D {
+    h: Float,
+    l: Float,
+}
+
+fn d(x: Float) -> D { D { h: x, l: 0.0 } }
+
+fn quick(a: Float, b: Float) -> D {
+    let s = a + b
+    D { h: s, l: b - (s - a) }
+}
+
+fn sum(a: Float, b: Float) -> D {
+    let s = a + b
+    let t = s - a
+    D { h: s, l: (a - (s - t)) + (b - t) }
+}
+
+fn product(a: Float, b: Float) -> D {
+    let p = a * b
+    let u = a * 134217729.0
+    let ah = u - (u - a)
+    let al = a - ah
+    let v = b * 134217729.0
+    let bh = v - (v - b)
+    let bl = b - bh
+    D { h: p, l: ((ah * bh - p) + ah * bl + al * bh) + al * bl }
+}
+
+fn plus(a: D, b: D) -> D {
+    let s = sum(a.h, b.h)
+    let t = sum(a.l, b.l)
+    let u = quick(s.h, s.l + t.h)
+    quick(u.h, u.l + t.l)
+}
+
+fn minus(a: D, b: D) -> D { plus(a, D { h: 0.0 - b.h, l: 0.0 - b.l }) }
+
+fn times(a: D, b: D) -> D {
+    let p = product(a.h, b.h)
+    quick(p.h, p.l + (a.h * b.l + a.l * b.h))
+}
+
+fn over(a: D, b: D) -> D {
+    let q = a.h / b.h
+    let r = minus(a, times(b, d(q)))
+    let q2 = r.h / b.h
+    let r2 = minus(r, times(b, d(q2)))
+    plus(quick(q, q2), d(r2.h / b.h))
+}
+
+fn root(a: D) -> D {
+    if a.h <= 0.0 { return d(0.0) }
+    let x = a.h.sqrt()
+    let r = minus(a, product(x, x))
+    let s = quick(x, r.h / (2.0 * x))
+    let r2 = minus(a, times(s, s))
+    plus(s, d(r2.h / (2.0 * x)))
+}
+
+fn near(x: D) -> Float { x.h + x.l }
+
+fn scaled(a: D, by: Float) -> D { D { h: a.h * by, l: a.l * by } }
+
+fn half_pi() -> D { D { h: 1.5707963267948966, l: 0.00000000000000006123233995736766 } }
+
+fn ln2() -> D { D { h: 0.6931471805599453, l: 0.000000000000000023190468138462996 } }
+
+fn ln10() -> D { D { h: 2.302585092994046, l: -0.00000000000000021707562233822494 } }
+
+fn nan() -> Float { 0.0 / 0.0 }
+
+fn inf() -> Float { 1.0 / 0.0 }
+
+fn finite(x: Float) -> Bool { x - x == 0.0 }
+
+fn rounded(x: Float) -> Int {
+    if x < 0.0 { 0 - (0.5 - x).to_int() } else { (x + 0.5).to_int() }
+}
+
+// ---------- powers of two ----------
+
+fn two(n: Int) -> Float {
+    let mut k = n.abs()
+    let mut p = if n < 0 { 0.5 } else { 2.0 }
+    let mut r = 1.0
+    while k > 0 {
+        if k & 1 == 1 { r = r * p }
+        k = k >> 1
+        if k > 0 { p = p * p }
+    }
+    r
+}
+
+pub fn frexp(x: Float) -> (Float, Int) {
+    if x == 0.0 || !finite(x) { return (x, 0) }
+    let mut m = x
+    let mut e = 0
+    for s in [512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+        while m.abs() >= two(s) {
+            m = m * two(0 - s)
+            e = e + s
+        }
+        while m.abs() < two(0 - s) {
+            m = m * two(s)
+            e = e - s
+        }
+    }
+    // from a half up to one
+    if m.abs() >= 1.0 {
+        m = m * 0.5
+        e = e + 1
+    }
+    (m, e)
+}
+
+pub fn ldexp(x: Float, n: Int) -> Float {
+    if x == 0.0 || !finite(x) { return x }
+    let (m, e) = frexp(x)
+    let e = e + n.max(-100000).min(100000)
+    if e > 1024 {
+        return if x < 0.0 { 0.0 - inf() } else { inf() }
+    }
+    if e < -1080 { return m * 0.0 }
+    let first = e.max(-1000).min(1000)
+    m * two(first) * two(e - first)
+}
+
+// ---------- e to a power, and logarithms ----------
+
+fn exp_d(x: D) -> (D, Int) {
+    let k = rounded(x.h / 0.6931471805599453)
+    let n = k.to_float()
+    let mut r = minus(minus(x, times(ln2(), d(n))), d(n * 0.0000000000000000000000000000000005707708438416212))
+    r = scaled(r, 1.0 / 512.0)
+    // e^r - 1, then doubled nine times
+    let mut t = r
+    let mut s = r
+    for i in 2..<11 {
+        t = over(times(t, r), d(i.to_float()))
+        s = plus(s, t)
+    }
+    for _ in 0..<9 { s = plus(scaled(s, 2.0), times(s, s)) }
+    (s, k)
+}
+
+fn exp_of(x: D) -> Float {
+    if x.h > 710.0 { return inf() }
+    if x.h < -746.0 { return 0.0 }
+    let (s, k) = exp_d(x)
+    ldexp(near(plus(s, d(1.0))), k)
+}
+
+pub fn exp(x: Float) -> Float {
+    if !finite(x) {
+        if x < 0.0 { 0.0 } else { x }
+    } else { exp_of(d(x)) }
+}
+
+fn expm1_d(x: D) -> D {
+    let (s, k) = exp_d(x)
+    if k == 0 { return s }
+    let p = two(k.max(-1000).min(1000))
+    plus(scaled(s, p), minus(d(p), d(1.0)))
+}
+
+pub fn expm1(x: Float) -> Float {
+    if x == 0.0 || x != x { return x }
+    if x > 700.0 { return exp(x) }
+    if x < -80.0 { return -1.0 }
+    if x.abs() < 1e-20 { return x }
+    near(expm1_d(d(x)))
+}
+
+// 2 * (s + s^3/3 + s^5/5 + ...), the logarithm of (1 + s) / (1 - s)
+fn series(s: D) -> D {
+    let z = times(s, s)
+    let mut t = s
+    let mut r = s
+    let mut k = 3
+    while t.h.abs() > r.h.abs() * 1e-34 && k < 99 {
+        t = times(t, z)
+        r = plus(r, over(t, d(k.to_float())))
+        k = k + 2
+    }
+    scaled(r, 2.0)
+}
+
+fn log_d(x: D) -> D {
+    let (m, e) = frexp(x.h)
+    let (m, e) = if m < 0.7071067811865476 { (m * 2.0, e - 1) } else { (m, e) }
+    let y = D { h: m, l: ldexp(x.l, 0 - e) }
+    let r = series(over(minus(y, d(1.0)), plus(y, d(1.0))))
+    if e == 0 { r } else { plus(times(ln2(), d(e.to_float())), r) }
+}
+
+fn log_by(x: Float, base: D) -> Float {
+    if x != x || x < 0.0 { return nan() }
+    if x == 0.0 { return 0.0 - inf() }
+    if !finite(x) { return x }
+    if base.h == 1.0 { near(log_d(d(x))) } else { near(over(log_d(d(x)), base)) }
+}
+
+pub fn log(x: Float) -> Float { log_by(x, d(1.0)) }
+
+pub fn log10(x: Float) -> Float { log_by(x, ln10()) }
+
+pub fn log2(x: Float) -> Float {
+    let (m, e) = frexp(x)
+    if m == 0.5 && finite(x) { return (e - 1).to_float() }
+    log_by(x, ln2())
+}
+
+pub fn log1p(x: Float) -> Float {
+    if x == 0.0 || x != x || x < -1.0 {
+        return if x < -1.0 { nan() } else { x }
+    }
+    if x == -1.0 { return 0.0 - inf() }
+    if !finite(x) { return x }
+    near(log1p_d(d(x)))
+}
+
+fn log1p_d(x: D) -> D {
+    if x.h.abs() < 0.4 { series(over(x, plus(x, d(2.0)))) } else { log_d(plus(d(1.0), x)) }
+}
+
+fn odd(y: Float) -> Bool { y.abs() < 9007199254740992.0 && y.to_int() % 2 != 0 }
+
+pub fn pow(x: Float, y: Float) -> Float {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if x != x || y != y { return nan() }
+    let whole = y.abs() >= 9007199254740992.0 || y.to_int().to_float() == y
+    let back = x < 0.0 || x == 0.0 && 1.0 / x < 0.0
+    let sign = if back && whole && odd(y) { -1.0 } else { 1.0 }
+    let a = x.abs()
+    if !finite(y) {
+        return if a == 1.0 { 1.0 } else if (a > 1.0) == (y > 0.0) { inf() } else { 0.0 }
+    }
+    if a == 0.0 || !finite(a) {
+        return if (a == 0.0) == (y > 0.0) { sign * 0.0 } else { sign * inf() }
+    }
+    if x < 0.0 && !whole { return nan() }
+    if y == 1.0 { return x }
+    if y == 0.5 { return x.sqrt() }
+    let (m, e) = frexp(a)
+    if m == 0.5 && whole && y.abs() < 5000.0 { return sign * ldexp(1.0, (e - 1) * y.to_int()) }
+    // small whole powers may be exact
+    if whole && y > 0.0 && y <= 64.0 {
+        let mut r = d(1.0)
+        for _ in 0..<y.to_int() { r = times(r, d(a)) }
+        if finite(r.h) && r.h < 1e290 && r.h > 1e-250 { return sign * near(r) }
+    }
+    let t = y * a_log(a)
+    if t > 710.0 { return sign * inf() }
+    if t < -746.0 { return sign * 0.0 }
+    sign * exp_of(times(log_d(d(a)), d(y)))
+}
+
+fn a_log(a: Float) -> Float { log_d(d(a)).h }
+
+pub fn exp2(x: Float) -> Float { pow(2.0, x) }
+
+pub fn exp10(x: Float) -> Float { pow(10.0, x) }
+
+pub fn cbrt(x: Float) -> Float {
+    if x == 0.0 || !finite(x) { return x }
+    let a = x.abs()
+    let (l, k) = exp_d(over(log_d(d(a)), d(3.0)))
+    let y = ldexp(near(plus(l, d(1.0))), k)
+    if x < 0.0 { 0.0 - y } else { y }
+}
+
+// ---------- angles ----------
+
+// How many quarter turns are in `x`, by four, and what is left.
+fn quarter(x: Float) -> (D, Int) {
+    if x.abs() > 100000.0 { return far(x) }
+    let k = rounded(x / 1.5707963267948966)
+    let n = k.to_float()
+    let r = minus(minus(d(x), product(n, 1.5707963267948966)), product(n, 0.00000000000000006123233995736766))
+    (plus(r, d(n * 0.0000000000000000000000000000000014973849048591698)), k & 3)
+}
+
+// 1/n's arc tangent times `one`.
+fn arc(n: Int, one: bigint.BigInt) -> bigint.BigInt {
+    let by = bigint.from_int(n * n)
+    let mut t = one.div(bigint.from_int(n))
+    let mut s = t
+    let mut k = 1
+    while !t.is_zero() {
+        t = t.div(by).neg()
+        k = k + 2
+        s = s.add(t.div(bigint.from_int(k)))
+    }
+    s
+}
+
+// The same with whole numbers, for an `x` with too few digits after the point.
+fn far(x: Float) -> (D, Int) {
+    let (m, e) = frexp(x.abs())
+    let m = (m * 9007199254740992.0).to_int()
+    let e = e - 53
+    let size = e.max(0) + 220
+    let one = bigint.from_int(2).pow(size)
+    let half = arc(5, one).mul(bigint.from_int(4)).sub(arc(239, one)).mul(bigint.from_int(2))
+    let (q, r) = bigint.from_int(m).mul(bigint.from_int(2).pow(size + e)).div_rem(half)
+    let mut turns = q.rem(bigint.from_int(4)).to_int() ?? 0
+    let mut r = r
+    if r.mul(bigint.from_int(2)).cmp(half) > 0 {
+        r = r.sub(half)
+        turns = turns + 1
+    }
+    // the 180 digits at the top are enough
+    let cut = r.div(bigint.from_int(2).pow(size - 180))
+    let h = cut.to_float()
+    let (hm, he) = frexp(h)
+    let whole = bigint.from_int((hm * 9007199254740992.0).to_int()).mul(bigint.from_int(2).pow((he - 53).max(0)))
+    let l = if he < 53 { 0.0 } else { cut.sub(whole).to_float() }
+    let y = D { h: ldexp(h, -180), l: ldexp(l, -180) }
+    if x < 0.0 { (scaled(y, -1.0), (0 - turns) & 3) } else { (y, turns & 3) }
+}
+
+fn sine(r: D) -> D {
+    let z = times(r, r)
+    let mut t = r
+    let mut s = r
+    let mut k = 2
+    while k < 34 && t.h != 0.0 {
+        t = scaled(over(times(t, z), d((k * (k + 1)).to_float())), -1.0)
+        s = plus(s, t)
+        k = k + 2
+    }
+    s
+}
+
+fn cosine(r: D) -> D {
+    let z = times(r, r)
+    let mut t = d(1.0)
+    let mut s = t
+    let mut k = 1
+    while k < 34 && t.h != 0.0 {
+        t = scaled(over(times(t, z), d((k * (k + 1)).to_float())), -1.0)
+        s = plus(s, t)
+        k = k + 2
+    }
+    s
+}
+
+fn turned(r: D, k: Int) -> D {
+    let s = if k & 1 == 0 { sine(r) } else { cosine(r) }
+    if k & 2 == 0 { s } else { scaled(s, -1.0) }
+}
+
+pub fn sin(x: Float) -> Float {
+    if !finite(x) { return nan() }
+    if x.abs() < 1e-10 { return x }
+    let (r, k) = quarter(x)
+    near(turned(r, k))
+}
+
+pub fn cos(x: Float) -> Float {
+    if !finite(x) { return nan() }
+    let (r, k) = quarter(x)
+    near(turned(r, k + 1))
+}
+
+pub fn tan(x: Float) -> Float {
+    if !finite(x) { return nan() }
+    if x.abs() < 1e-10 { return x }
+    let (r, k) = quarter(x)
+    near(over(turned(r, k), turned(r, k + 1)))
+}
+
+fn atan_d(x: D) -> D {
+    if x.h < 0.0 { return scaled(atan_d(scaled(x, -1.0)), -1.0) }
+    if x.h > 1.0 { return minus(half_pi(), atan_d(over(d(1.0), x))) }
+    // half the angle, three times
+    let mut y = x
+    for _ in 0..<3 { y = over(y, plus(d(1.0), root(plus(d(1.0), times(y, y))))) }
+    let z = times(y, y)
+    let mut t = y
+    let mut s = y
+    let mut k = 3
+    while t.h > s.h * 1e-34 && k < 99 {
+        t = times(t, z)
+        let u = over(t, d(k.to_float()))
+        s = if k & 2 == 2 { minus(s, u) } else { plus(s, u) }
+        k = k + 2
+    }
+    scaled(s, 8.0)
+}
+
+pub fn atan(x: Float) -> Float {
+    if x != x || x.abs() < 1e-10 { return x }
+    if x.abs() > 1e30 {
+        return if x < 0.0 { -1.5707963267948966 } else { 1.5707963267948966 }
+    }
+    near(atan_d(d(x)))
+}
+
+pub fn atan2(y: Float, x: Float) -> Float {
+    if x != x || y != y { return nan() }
+    let low = y < 0.0 || y == 0.0 && 1.0 / y < 0.0
+    let left = x < 0.0 || x == 0.0 && 1.0 / x < 0.0
+    let sign = if low { -1.0 } else { 1.0 }
+    if y == 0.0 {
+        return if left { sign * 3.141592653589793 } else { y }
+    }
+    if x == 0.0 { return sign * 1.5707963267948966 }
+    if !finite(x) && !finite(y) {
+        return sign * (if left { 2.356194490192345 } else { 0.7853981633974483 })
+    }
+    if !finite(y) { return sign * 1.5707963267948966 }
+    if !finite(x) {
+        return if left { sign * 3.141592653589793 } else { sign * 0.0 }
+    }
+    let (_, ey) = frexp(y)
+    let (_, ex) = frexp(x)
+    if ey - ex > 100 { return sign * 1.5707963267948966 }
+    if ex - ey > 100 {
+        return if left { sign * 3.141592653589793 } else { y / x }
+    }
+    let e = 0 - ex.max(ey)
+    let a = atan_d(over(d(ldexp(y.abs(), e)), d(ldexp(x.abs(), e))))
+    sign * near(if left { minus(scaled(half_pi(), 2.0), a) } else { a })
+}
+
+fn asin_d(x: Float) -> D { atan_d(over(d(x), root(times(minus(d(1.0), d(x)), sum(1.0, x))))) }
+
+pub fn asin(x: Float) -> Float {
+    if x != x || x.abs() > 1.0 { return nan() }
+    if x.abs() == 1.0 { return x * 1.5707963267948966 }
+    if x.abs() < 1e-10 { return x }
+    near(asin_d(x))
+}
+
+pub fn acos(x: Float) -> Float {
+    if x != x || x.abs() > 1.0 { return nan() }
+    if x == 1.0 { return 0.0 }
+    if x == -1.0 { return 3.141592653589793 }
+    near(scaled(atan_d(root(over(sum(1.0, 0.0 - x), sum(1.0, x)))), 2.0))
+}
+
+pub fn sinh(x: Float) -> Float {
+    if !finite(x) || x.abs() < 1e-10 { return x }
+    let a = x.abs()
+    let y = if a > 700.0 { exp_of(minus(d(a), ln2())) } else {
+        let e = expm1_d(d(a))
+        near(scaled(plus(e, over(e, plus(e, d(1.0)))), 0.5))
+    }
+    if x < 0.0 { 0.0 - y } else { y }
+}
+
+pub fn cosh(x: Float) -> Float {
+    if !finite(x) {
+        return if x != x { x } else { inf() }
+    }
+    let a = x.abs()
+    if a > 700.0 { return exp_of(minus(d(a), ln2())) }
+    let e = plus(expm1_d(d(a)), d(1.0))
+    near(scaled(plus(e, over(d(1.0), e)), 0.5))
+}
+
+pub fn tanh(x: Float) -> Float {
+    if x != x || x.abs() < 1e-10 { return x }
+    if x.abs() > 40.0 {
+        return if x < 0.0 { -1.0 } else { 1.0 }
+    }
+    let e = expm1_d(d(x * 2.0))
+    near(over(e, plus(e, d(2.0))))
+}
+
+pub fn asinh(x: Float) -> Float {
+    if !finite(x) || x.abs() < 1e-10 { return x }
+    let a = x.abs()
+    let y = if a > 1e30 { near(plus(log_d(d(a)), ln2())) } else {
+        // log(1 + a + a^2 / (1 + sqrt(1 + a^2)))
+        let q = product(a, a)
+        near(log1p_d(plus(d(a), over(q, plus(d(1.0), root(plus(d(1.0), q)))))))
+    }
+    if x < 0.0 { 0.0 - y } else { y }
+}
+
+pub fn acosh(x: Float) -> Float {
+    if x != x || x < 1.0 { return nan() }
+    if !finite(x) { return x }
+    if x > 1e30 { return near(plus(log_d(d(x)), ln2())) }
+    let t = sum(x, -1.0)
+    near(log1p_d(plus(t, root(times(t, plus(t, d(2.0)))))))
+}
+
+pub fn atanh(x: Float) -> Float {
+    if x != x || x.abs() > 1.0 { return nan() }
+    if x.abs() == 1.0 { return x * inf() }
+    if x.abs() < 1e-10 { return x }
+    let a = d(x.abs())
+    let y = near(scaled(log1p_d(over(scaled(a, 2.0), minus(d(1.0), a))), 0.5))
+    if x < 0.0 { 0.0 - y } else { y }
+}
+
+pub fn hypot(x: Float, y: Float) -> Float {
+    if !finite(x) && x == x || !finite(y) && y == y { return inf() }
+    if x != x || y != y { return nan() }
+    let (_, e) = frexp(if x.abs() > y.abs() { x } else { y })
+    let (a, b) = (ldexp(x, 0 - e), ldexp(y, 0 - e))
+    ldexp(near(root(plus(product(a, a), product(b, b)))), e)
+}
+
+// ---------- the gamma and error functions ----------
+
+fn log_gamma_d(x: D) -> D {
+    let mut p = d(1.0)
+    let mut y = x
+    while y.h < 24.0 {
+        p = times(p, y)
+        y = plus(y, d(1.0))
+    }
+    let half_log = D { h: 0.9189385332046728, l: -0.000000000000000038782941580672414 }
+    let mut s = plus(minus(times(minus(y, d(0.5)), log_d(y)), y), half_log)
+    let z = times(y, y)
+    let mut t = y
+    for (a, b) in [(1.0, 12.0), (-1.0, 360.0), (1.0, 1260.0), (-1.0, 1680.0), (1.0, 1188.0), (-691.0, 360360.0), (1.0, 156.0), (-3617.0, 122400.0), (43867.0, 244188.0), (-174611.0, 125400.0)] {
+        s = plus(s, over(d(a), times(d(b), t)))
+        t = times(t, z)
+    }
+    if p.h == 1.0 { s } else { minus(s, log_d(p)) }
+}
+
+// The sine of pi times `x`.
+fn sine_pi(x: Float) -> D {
+    let n = rounded(x)
+    let r = times(scaled(half_pi(), 2.0), sum(x, 0.0 - n.to_float()))
+    let s = sine(r)
+    if n % 2 == 0 { s } else { scaled(s, -1.0) }
+}
+
+pub fn lgamma(x: Float) -> Float {
+    if x != x { return x }
+    if !finite(x) { return inf() }
+    let whole = x.abs() > 9007199254740992.0 || x.to_int().to_float() == x
+    if whole && x <= 0.0 { return inf() }
+    if x == 1.0 || x == 2.0 { return 0.0 }
+    if x > 1e300 { return x * (a_log(x) - 1.0) }
+    if x > 0.0 { return near(log_gamma_d(d(x))) }
+    let s = times(sine_pi(x), d(x))
+    let a = over(scaled(half_pi(), 2.0), if s.h < 0.0 { scaled(s, -1.0) } else { s })
+    near(minus(log_d(a), log_gamma_d(d(0.0 - x))))
+}
+
+// The sign of the gamma function.
+pub fn gamma_sign(x: Float) -> Int {
+    if x >= 0.0 || x != x || !finite(x) {
+        return if x == 0.0 && 1.0 / x < 0.0 { -1 } else { 1 }
+    }
+    let n = x.to_int()
+    if n.to_float() == x { return 1 }
+    if n % 2 == 0 { -1 } else { 1 }
+}
+
+pub fn tgamma(x: Float) -> Float {
+    if x != x || x < 0.0 && !finite(x) { return nan() }
+    if x == 0.0 { return 1.0 / x }
+    if x > 171.7 { return inf() }
+    let whole = x.to_int().to_float() == x
+    if whole && x < 0.0 { return nan() }
+    if whole {
+        let mut p = d(1.0)
+        for i in 2..<x.to_int() { p = times(p, d(i.to_float())) }
+        return near(p)
+    }
+    if x > 0.0 { return exp_of(log_gamma_d(d(x))) }
+    if x < -190.0 { return 0.0 }
+    let s = times(sine_pi(x), d(x))
+    let g = exp_of(scaled(log_gamma_d(d(0.0 - x)), 1.0))
+    0.0 - near(over(scaled(half_pi(), 2.0), s)) / g
+}
+
+fn erf_d(x: Float) -> D {
+    // x * 2/sqrt(pi) * e^(-x^2) * (1 + 2x^2/3 + (2x^2)^2/15 + ...)
+    let z = scaled(product(x, x), 2.0)
+    let mut t = d(x)
+    let mut s = t
+    let mut k = 3
+    while t.h > s.h * 1e-34 && k < 999 {
+        t = over(times(t, z), d(k.to_float()))
+        s = plus(s, t)
+        k = k + 2
+    }
+    let (e, n) = exp_d(scaled(product(x, x), -1.0))
+    let e = scaled(plus(e, d(1.0)), two(n.max(-1000)))
+    times(times(s, e), D { h: 1.1283791670955126, l: 0.00000000000000001533545961316588 })
+}
+
+pub fn erf(x: Float) -> Float {
+    if x != x { return x }
+    if x < 0.0 { return 0.0 - erf(0.0 - x) }
+    if x > 6.0 { return 1.0 }
+    if x == 0.0 { return x }
+    near(erf_d(x))
+}
+
+pub fn erfc(x: Float) -> Float {
+    if x != x { return x }
+    if x < 3.0 {
+        return if x < -6.0 { 2.0 } else {
+            near(minus(d(1.0), if x < 0.0 { scaled(erf_d(0.0 - x), -1.0) } else { erf_d(x) }))
+        }
+    }
+    if x > 27.3 { return 0.0 }
+    // a continued fraction, from its end
+    let mut f = d(x)
+    let mut k = 300
+    while k > 0 {
+        f = plus(d(x), over(d(k.to_float() / 2.0), f))
+        k = k - 1
+    }
+    let (e, n) = exp_d(scaled(product(x, x), -1.0))
+    let y = over(times(plus(e, d(1.0)), D { h: 1.1283791670955126 / 2.0, l: 0.00000000000000001533545961316588 / 2.0 }), f)
+    ldexp(near(y), n)
+}
+
+// ---------- the rest ----------
+
+pub fn fmod(x: Float, y: Float) -> Float {
+    if !finite(x) || y != y || y == 0.0 { return nan() }
+    if !finite(y) { return x }
+    let b = y.abs()
+    let mut a = x.abs()
+    while a >= b {
+        // the largest b * 2^k that is not more: taking it away is exact
+        let (_, ea) = frexp(a)
+        let (_, eb) = frexp(b)
+        let mut c = ldexp(b, ea - eb)
+        if c > a { c = ldexp(b, ea - eb - 1) }
+        a = a - c
+    }
+    if x < 0.0 { 0.0 - a } else { a }
+}
+
+// What is left of `x` by the nearest multiple of `y`.
+pub fn remainder(x: Float, y: Float) -> Float {
+    if !finite(x) || y != y || y == 0.0 { return nan() }
+    if !finite(y) { return x }
+    let b = y.abs()
+    let a = fmod(x.abs(), 2.0 * b)
+    let a = if a != a { x.abs() } else { a }
+    let r = if a > b {
+        let t = a - b
+        if 2.0 * t >= b { t - b } else { t }
+    } else if 2.0 * a > b { a - b } else { a }
+    if x < 0.0 { 0.0 - r } else { r }
+}
+
+pub fn fma(x: Float, y: Float, z: Float) -> Float {
+    let p = x * y
+    if !finite(p) || !finite(z) || p.abs() > 1e290 || p.abs() < 1e-280 { return p + z }
+    near(plus(product(x, y), d(z)))
+}
+
+pub fn next(x: Float, y: Float) -> Float {
+    if x != x || y != y { return nan() }
+    if x == y { return y }
+    let least = ldexp(1.0, -1074)
+    if x == 0.0 {
+        return if y > 0.0 { least } else { 0.0 - least }
+    }
+    if !finite(x) {
+        return if x < 0.0 { -1.7976931348623157e308 } else { 1.7976931348623157e308 }
+    }
+    let (m, e) = frexp(x.abs())
+    let away = (y > x) == (x > 0.0)
+    // below a power of two the steps are half as wide
+    let step = ldexp(1.0, (e - 53 - (if m == 0.5 && !away { 1 } else { 0 })).max(-1074))
+    let a = if away { x.abs() + step } else { x.abs() - step }
+    if x < 0.0 { 0.0 - a } else { a }
+}
+
+test "maths" {
+    let close = |a: Float, b: Float| (a - b).abs() <= b.abs() * 3e-16
+    for (a, b) in [(sin(1.0), 0.8414709848078965), (cos(2.0), -0.4161468365471424), (sin(1e22), -0.8522008497671888), (sin(1e300), -0.8178819121159085), (exp(1.0), 2.718281828459045), (log(10.0), 2.302585092994046), (atan(1.0), 0.7853981633974483), (tgamma(0.5), 1.772453850905516), (lgamma(100.3), 360.5147057290581), (erfc(10.0), 2.088487583762545e-45), (pow(2.0, 0.5), 1.4142135623730951), (cbrt(-1.7), -1.193483191927337), (tgamma(-1.5), 2.3632718012073544)] { assert(close(a, b)) }
+    assert_eq(log2(1024.0), 10.0)
+    assert_eq(frexp(10.0), (0.625, 4))
+    assert_eq(fmod(-5.0, 3.0), -2.0)
+    assert_eq(next(0.0, 1.0), 5e-324)
+}

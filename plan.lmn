@@ -1,0 +1,957 @@
+// A filter's syntax tree to the plan it runs as: names become places, and
+// each step knows whether it gives exactly one value, which is the faster
+// way to run it.
+use lang
+use modules
+use value
+
+pub struct Op {
+    // whether it gives one value for each it gets (or an error)
+    pub one: Bool,
+    pub e: E,
+}
+
+pub enum E {
+    Me,
+    Const(value.V),
+    // the variable or argument that many places out
+    Var(Int),
+    Arg(Int),
+    // a member by name
+    Key(Op, Str, Int),
+    At(Op, Op),
+    Cut(Op, Op, Op),
+    Each(Op),
+    Down,
+    Collect(Op),
+    Object(List[(Op, Op)]),
+    Text(Str, List[Op]),
+    Neg(Op),
+    Math(Arith, Op, Op),
+    Test(Test, Op, Op),
+    And(Op, Op),
+    Or(Op, Op),
+    If(Op, Op, Op),
+    Pipe(Op, Op),
+    Comma(Op, Op),
+    Alt(Op, Op),
+    Try(Op, Option[Op]),
+    // the body runs with one variable more
+    As(Op, Op),
+    // each way in turn, while they fail
+    Ways(List[Op]),
+    Reduce(Op, Op, Op),
+    Foreach(Op, Op, Op, Op),
+    Label(Op),
+    Break(Int),
+    // the function, how many places its own are further out (-1: it uses
+    // none), and its arguments
+    Call(Int, Int, List[Op]),
+    // a filter run with that many places fewer
+    Up(Int, Op),
+    Do(Fn, List[Op]),
+    Select(Op),
+    Empty,
+    Range(Op, Op, Op),
+    Limit(Op, Op),
+    First(Op),
+    Recurse(Op),
+    Paths(Op),
+    Set(Str, Op, Op),
+    Del(Op),
+    SortBy(How, Op),
+    AnyAll(Bool, Op, Op),
+    Inputs,
+}
+
+pub enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+pub enum Test {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+pub enum How {
+    InOrder,
+    Groups,
+    Once,
+    Least,
+    Most,
+}
+
+// Functions of the input and of values.
+pub enum Fn {
+    Length,
+    Utf8Length,
+    Not,
+    Keys,
+    KeysUnsorted,
+    Values,
+    Add,
+    Has,
+    Contains,
+    Error,
+    ErrorMe,
+    Type,
+    Tostring,
+    Tonumber,
+    Tojson,
+    Fromjson,
+    Toboolean,
+    Reverse,
+    Sort,
+    Unique,
+    Min,
+    Max,
+    Flatten,
+    FlattenTo,
+    Join,
+    Split,
+    SplitRe,
+    Startswith,
+    Endswith,
+    Ltrimstr,
+    Rtrimstr,
+    Trimstr,
+    Trim,
+    Ltrim,
+    Rtrim,
+    Down,
+    Up,
+    Explode,
+    Implode,
+    ToEntries,
+    FromEntries,
+    GetPath,
+    SetPath,
+    DelPaths,
+    Transpose,
+    Indices,
+    Index,
+    Rindex,
+    Bsearch,
+    Match,
+    Format,
+    Floor,
+    Ceil,
+    Round,
+    Sqrt,
+    Fabs,
+    Abs,
+    Pow,
+    Log,
+    Log2,
+    Log10,
+    Exp,
+    Exp2,
+    Exp10,
+    Trunc,
+    Sin,
+    Cos,
+    Tan,
+    Atan,
+    Asin,
+    Acos,
+    Atan2,
+    Nan,
+    Infinite,
+    IsNan,
+    IsInfinite,
+    IsNormal,
+    Now,
+    Mktime,
+    Gmtime,
+    Localtime,
+    Strftime,
+    Strptime,
+    Todate,
+    Fromdate,
+    Input,
+    Debug,
+    DebugWith,
+    Stderr,
+    Halt,
+    HaltError,
+    Env,
+    EnvAll,
+    InputFilename,
+    InputLine,
+    Builtins,
+    Splits,
+    Tostream,
+    Getsearch,
+    Ltrimmed,
+    Significand,
+    Logb,
+    Cbrt,
+    Fmod,
+    Fma,
+    Ldexp,
+    Scalb,
+    Hypot,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
+    Expm1,
+    Log1p,
+    Nearbyint,
+    Frexp,
+    Modf,
+    Fmin,
+    Fmax,
+    Fdim,
+    Copysign,
+    Strflocaltime,
+    Toarray,
+    HaveDecnum,
+    Location,
+    Modulemeta,
+    // one of C's maths functions
+    C(Str),
+}
+
+// The native function of that name with that many values.
+fn native(name: Str, n: Int) -> Option[Fn] {
+    let f = match (name, n) {
+        ("length", 0) => Length,
+        ("utf8bytelength", 0) => Utf8Length,
+        ("not", 0) => Not,
+        ("keys", 0) => Keys,
+        ("keys_unsorted", 0) => KeysUnsorted,
+        ("add", 0) => Fn.Add,
+        ("has", 1) => Has,
+        ("contains", 1) => Contains,
+        ("error", 1) => Error,
+        ("error", 0) => ErrorMe,
+        ("type", 0) => Type,
+        ("tostring", 0) => Tostring,
+        ("tonumber", 0) => Tonumber,
+        ("toboolean", 0) => Toboolean,
+        ("tojson", 0) => Tojson,
+        ("fromjson", 0) => Fromjson,
+        ("reverse", 0) => Reverse,
+        ("sort", 0) => Fn.Sort,
+        ("unique", 0) => Fn.Unique,
+        ("min", 0) => Fn.Min,
+        ("max", 0) => Fn.Max,
+        ("flatten", 0) => Flatten,
+        ("flatten", 1) => FlattenTo,
+        ("join", 1) => Join,
+        ("split", 1) => Split,
+        ("split", 2) => SplitRe,
+        ("startswith", 1) => Startswith,
+        ("endswith", 1) => Endswith,
+        ("ltrimstr", 1) => Ltrimstr,
+        ("rtrimstr", 1) => Rtrimstr,
+        ("trimstr", 1) => Trimstr,
+        ("trim", 0) => Trim,
+        ("ltrim", 0) => Ltrim,
+        ("rtrim", 0) => Rtrim,
+        ("ascii_downcase", 0) => Fn.Down,
+        ("ascii_upcase", 0) => Fn.Up,
+        ("explode", 0) => Explode,
+        ("implode", 0) => Implode,
+        ("to_entries", 0) => ToEntries,
+        ("from_entries", 0) => FromEntries,
+        ("getpath", 1) => GetPath,
+        ("setpath", 2) => SetPath,
+        ("delpaths", 1) => DelPaths,
+        ("transpose", 0) => Transpose,
+        ("indices", 1) | ("_indices", 1) => Indices,
+        ("index", 1) => Index,
+        ("rindex", 1) => Rindex,
+        ("bsearch", 1) => Bsearch,
+        ("_match", 3) => Match,
+        ("format", 1) => Format,
+        ("floor", 0) => Floor,
+        ("ceil", 0) => Ceil,
+        ("round", 0) => Round,
+        ("trunc", 0) => Trunc,
+        ("nearbyint", 0) | ("rint", 0) => Nearbyint,
+        ("sqrt", 0) => Sqrt,
+        ("fabs", 0) => Fabs,
+        ("abs", 0) => Abs,
+        ("pow", 2) => Pow,
+        ("nan", 0) => Nan,
+        ("infinite", 0) => Infinite,
+        ("isnan", 0) => IsNan,
+        ("isinfinite", 0) => IsInfinite,
+        ("isnormal", 0) => IsNormal,
+        ("fmin", 2) => Fmin,
+        ("fmax", 2) => Fmax,
+        ("now", 0) => Now,
+        ("mktime", 0) => Mktime,
+        ("gmtime", 0) => Gmtime,
+        ("strftime", 1) => Strftime,
+        ("strptime", 1) => Strptime,
+        ("localtime", 0) => Localtime,
+        ("strflocaltime", 1) => Strflocaltime,
+        ("builtins", 0) => Builtins,
+        ("modulemeta", 0) => Modulemeta,
+        ("input", 0) => Input,
+        ("debug", 0) => Debug,
+        ("stderr", 0) => Stderr,
+        ("halt", 0) => Halt,
+        ("halt_error", 1) => HaltError,
+        ("input_filename", 0) => InputFilename,
+        ("input_line_number", 0) => InputLine,
+        ("toarray", 0) => Toarray,
+        ("fma", 3) => Fma,
+        _ => {
+            // C's functions of one number and of two
+            let c = if n == 0 { one_number() } else if n == 2 { two_numbers() } else { "" }
+            if !" {c} ".contains(" {name} ") { return None }
+            C(name)
+        },
+    }
+    Some(f)
+}
+
+fn one_number() -> Str { "exp exp2 exp10 expm1 log log2 log10 log1p sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh cbrt lgamma tgamma erf erfc frexp modf logb significand lgamma_r gamma" }
+
+fn two_numbers() -> Str { "atan2 hypot fmod remainder drem copysign fdim nextafter nexttoward ldexp scalb scalbln" }
+
+// Functions written as filters, compiled when one is used.
+fn library() -> Str {
+    `
+def map_values(f): .[] |= f;
+def recurse(f; cond): def r: ., (f | select(cond) | r); r;
+def while(cond; update): def _while: if cond then ., (update | _while) else empty end; _while;
+def until(cond; update): def _until: if cond then . else (update | _until) end; _until;
+def repeat(f): def _repeat: f, _repeat; _repeat;
+def in(xs): . as $x | xs | has($x);
+def inside(xs): . as $x | xs | contains($x);
+def with_entries(f): to_entries | map(f) | from_entries;
+def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;
+def first: .[0];
+def last: .[-1];
+def last(f): reduce f as $x ([]; [$x]) | .[];
+def nth($n): .[$n];
+def nth($n; f): if $n < 0 then error("nth doesn't support negative indices") else first(skip($n; f)) end;
+def skip($n; f): if $n > 0 then foreach f as $x ($n; . - 1; if . < 0 then $x else empty end) elif $n == 0 then f else error("skip doesn't support negative count") end;
+def add(f): reduce f as $x (null; . + $x);
+def values: select(. != null);
+def nulls: select(. == null);
+def booleans: select(type == "boolean");
+def numbers: select(type == "number");
+def strings: select(type == "string");
+def arrays: select(type == "array");
+def objects: select(type == "object");
+def iterables: select(type | . == "array" or . == "object");
+def scalars: select(type | . != "array" and . != "object");
+def finites: select(isinfinite or isnan | not);
+def normals: select(isnormal);
+def paths: path(.[]? | ..);
+def paths(f): . as $all | paths | select(. as $p | $all | getpath($p) | f);
+def leaf_paths: paths(scalars);
+def pick(f): . as $top | reduce path(f) as $p (null; setpath($p; $top | getpath($p)));
+def debug(f): (f | debug | empty), .;
+def halt_error: halt_error(5);
+def todateiso8601: strftime("%Y-%m-%dT%H:%M:%SZ");
+def todate: todateiso8601;
+def fromdateiso8601: strptime("%Y-%m-%dT%H:%M:%SZ") | mktime;
+def fromdate: fromdateiso8601;
+def isfinite: type == "number" and (isinfinite | not);
+def JOIN($idx; idx_expr): [.[] | [., $idx[idx_expr]]];
+def JOIN($idx; stream; idx_expr): stream | [., $idx[idx_expr]];
+def JOIN($idx; stream; idx_expr; join_expr): stream | [., $idx[idx_expr]] | join_expr;
+def get_search_list: [];
+def date: todate;
+def dateadd(u; n): . + n;
+def datesub(u; n): . - n;
+def match(re; mode): _match(re; mode; false) | .[];
+def match($val): ($val | type) as $vt | if $vt == "string" then match($val; null) elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then match($val[0]; null) else error($vt + " not a string or array") end;
+def test(re; mode): _match(re; mode; true);
+def test($val): ($val | type) as $vt | if $vt == "string" then test($val; null) elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then test($val[0]; null) else error($vt + " not a string or array") end;
+def capture(re; mods): match(re; mods) | reduce (.captures | .[] | select(.name != null) | {(.name): .string}) as $pair ({}; . + $pair);
+def capture($val): ($val | type) as $vt | if $vt == "string" then capture($val; null) elif $vt == "array" and ($val | length) > 1 then capture($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then capture($val[0]; null) else error($vt + " not a string or array") end;
+def scan($re; $flags): match($re; "g" + $flags) | if (.captures | length > 0) then [.captures | .[] | .string] else .string end;
+def scan($re): scan($re; null);
+def splits($re; $flags): split($re; $flags) | .[];
+def splits($re): splits($re; null);
+def sub($re; s; $flags): . as $in | (reduce match($re; $flags) as $edit ({result: [], previous: 0}; $in[.previous:($edit | .offset)] as $gap | [reduce ($edit | .captures | .[] | select(.name != null) | {(.name): .string}) as $pair ({}; . + $pair) | s] as $inserts | reduce range(0; $inserts | length) as $ix (.; .result[$ix] += $gap + $inserts[$ix]) | .previous = ($edit | .offset + .length)) | .result[] + $in[.previous:]) // $in;
+def sub($re; s): sub($re; s; "");
+def gsub($re; s; flags): sub($re; s; flags + "g");
+def gsub($re; s): sub($re; s; "g");
+def ascii: [.] | implode;
+def combinations: if length == 0 then [] else .[0][] as $x | (.[1:] | combinations) as $w | [$x] + $w end;
+def combinations(n): . as $dot | [range(n)] | map($dot) | combinations;
+def isvalid(f): try (f | true) catch false;
+def tostream: path(def r: (.[]? | r), .; r) as $p | getpath($p) | reduce path(.[]?) as $q ([$p, .]; [$p + $q]);
+def fromstream(f): {x: null, e: false} as $init | foreach f as $i ($init; if .e then $init else . end | if $i | length == 2 then setpath(["e"]; $i[0] | length == 0) | setpath(["x"] + $i[0]; $i[1]) else setpath(["e"]; $i[0] | length == 1) end; if .e then .x else empty end);
+def truncate_stream(stream): . as $n | null | stream | . as $input | if (.[0] | length) > $n then setpath([0]; .[0][$n:]) else empty end;
+def INDEX(stream; idx_expr): reduce stream as $row ({}; .[$row | idx_expr | tostring] = $row);
+def INDEX(idx_expr): INDEX(.[]; idx_expr);
+def IN(s): any(s == .; .);
+def IN(src; s): any(src == s; .);
+def have_literal_numbers: true;
+def have_decnum: true;
+def getenv(n): env[n];
+`
+}
+
+// What `builtins` lists.
+pub fn builtins() -> List[Str] {
+    `IN/1 IN/2 INDEX/1 INDEX/2 JOIN/2 JOIN/3 JOIN/4 abs/0 acos/0 acosh/0 add/0 add/1 all/0 all/1 all/2 any/0 any/1 any/2 arrays/0 ascii_downcase/0 ascii_upcase/0 asin/0 asinh/0 atan/0 atan2/2 atanh/0 booleans/0 bsearch/1 builtins/0 capture/1 capture/2 cbrt/0 ceil/0 combinations/0 combinations/1 contains/1 copysign/2 cos/0 cosh/0 debug/0 debug/1 del/1 delpaths/1 drem/2 empty/0 endswith/1 env/0 erf/0 erfc/0 error/0 error/1 exp/0 exp10/0 exp2/0 explode/0 expm1/0 fabs/0 fdim/2 finites/0 first/0 first/1 flatten/0 flatten/1 floor/0 fma/3 fmax/2 fmin/2 fmod/2 format/1 frexp/0 from_entries/0 fromdate/0 fromdateiso8601/0 fromjson/0 fromstream/1 gamma/0 get_jq_origin/0 get_prog_origin/0 get_search_list/0 getpath/1 gmtime/0 group_by/1 gsub/2 gsub/3 halt/0 halt_error/0 halt_error/1 has/1 have_decnum/0 have_literal_numbers/0 hypot/2 implode/0 in/1 index/1 indices/1 infinite/0 input/0 input_filename/0 input_line_number/0 inputs/0 inside/1 isempty/1 isfinite/0 isinfinite/0 isnan/0 isnormal/0 iterables/0 j0/0 j1/0 jn/2 join/1 keys/0 keys_unsorted/0 last/0 last/1 ldexp/2 length/0 lgamma/0 lgamma_r/0 limit/2 localtime/0 log/0 log10/0 log1p/0 log2/0 logb/0 ltrim/0 ltrimstr/1 map/1 map_values/1 match/1 match/2 max/0 max_by/1 min/0 min_by/1 mktime/0 modf/0 modulemeta/0 nan/0 nearbyint/0 nextafter/2 nexttoward/2 normals/0 not/0 now/0 nth/1 nth/2 nulls/0 numbers/0 objects/0 path/1 paths/0 paths/1 pick/1 pow/2 range/1 range/2 range/3 recurse/0 recurse/1 recurse/2 remainder/2 repeat/1 reverse/0 rindex/1 rint/0 round/0 rtrim/0 rtrimstr/1 scalars/0 scalb/2 scalbln/2 scan/1 scan/2 select/1 setpath/2 significand/0 sin/0 sinh/0 skip/2 sort/0 sort_by/1 split/1 split/2 splits/1 splits/2 sqrt/0 startswith/1 stderr/0 strflocaltime/1 strftime/1 strings/0 strptime/1 sub/2 sub/3 tan/0 tanh/0 test/1 test/2 tgamma/0 to_entries/0 toboolean/0 todate/0 todateiso8601/0 tojson/0 tonumber/0 tostream/0 tostring/0 transpose/0 trim/0 trimstr/1 trunc/0 truncate_stream/1 type/0 unique/0 unique_by/1 until/2 utf8bytelength/0 values/0 walk/1 while/2 with_entries/1 y0/0 y1/0 yn/2`.split(" ")
+}
+
+pub struct Fun {
+    pub body: Op,
+    one: Bool,
+    // called from within itself
+    again: Bool,
+    pub name: Str,
+}
+
+struct Slot {
+    name: Str,
+    // -1 for a variable or an argument, -2 for the data `id`, else a
+    // function with that many
+    count: Int,
+    id: Int,
+    // how many places there were outside it
+    depth: Int,
+}
+
+struct Plan {
+    funs: List[Fun],
+    scope: List[Slot],
+    depth: Int,
+    wrong: Str,
+    named: Map[Str, value.V],
+    known: Map[Str, lang.Fun],
+    made: Map[Str, Int],
+    // files imported as data, and the names each module has
+    data: List[value.V],
+    modules: Map[Str, List[Slot]],
+    load: modules.Loader,
+}
+
+pub struct Program {
+    pub funs: List[Fun],
+    pub main: Op,
+}
+
+pub fn plan(text: Str, named: Map[Str, value.V], load: modules.Loader) -> Result[Program, Str] {
+    let (top, a) = lang.program(text)?
+    let mut p = Plan { funs: [], scope: [], depth: 0, wrong: "", named, known: map(), made: map(), data: [], modules: map(), load }
+    p.imports(top, "")?
+    let main = p.op(a)
+    if p.wrong != "" { return Err(p.wrong) }
+    Ok(Program { funs: p.funs, main })
+}
+
+// Brings in what `m`, a file in `dir`, imports.
+fn imports(mut self: Plan, m: lang.Module, dir: Str) -> Result[(), Str] {
+    for i in m.imports {
+        if i.name.starts_with("$") {
+            let v = self.load.data(i.path, i.meta, dir)?
+            let id = self.data.len()
+            self.data.push(v)
+            let s = i.name.slice(1, i.name.len())
+            for name in ["$" + s, "$" + s + "::" + s] { self.scope.push(Slot { name, count: -2, id, depth: self.depth }) }
+            continue
+        }
+        let slots = self.module(i, dir)?
+        let prefix = if i.name == "" { "" } else { i.name + "::" }
+        for s in slots { self.scope.push({ s with name: prefix + s.name }) }
+    }
+    Ok(())
+}
+
+fn module(mut self: Plan, i: lang.Import, dir: Str) -> Result[List[Slot], Str] {
+    let (path, text) = self.load.code(i.path, i.meta, dir)?
+    if let Some(slots) = self.modules.get(path) { return Ok(slots) }
+    let m = match lang.library(text) {
+        Ok(m) => m,
+        Err(e) => { return Err("{path}: {e}") },
+    }
+    // in case it imports itself
+    self.modules[path] = []
+    let (scope, depth) = (self.scope, self.depth)
+    self.scope = []
+    self.depth = 0
+    self.imports(m, modules.parent(path))?
+    let from = self.scope.len()
+    for f in m.defs { self.define(f) }
+    let slots = self.scope.skip(from)
+    self.scope = scope
+    self.depth = depth
+    if self.wrong != "" { return Err("{path}: {self.wrong}") }
+    self.modules[path] = slots
+    Ok(slots)
+}
+
+fn single(e: E) -> Op { Op { one: true, e } }
+
+fn several(e: E) -> Op { Op { one: false, e } }
+
+fn quiet(e: E, one: Bool) -> Op { Op { one, e } }
+
+pub fn const(v: value.V) -> Op { single(Const(v)) }
+
+fn fail(mut self: Plan, what: Str) -> Op {
+    if self.wrong == "" { self.wrong = what }
+    single(Me)
+}
+
+fn bind(mut self: Plan, name: Str) {
+    self.scope.push(Slot { name, count: -1, id: 0, depth: self.depth })
+    self.depth = self.depth + 1
+}
+
+// Leaves the names after the first `n`.
+fn leave(mut self: Plan, n: Int, depth: Int) {
+    self.scope.truncate(n)
+    self.depth = depth
+}
+
+fn op(mut self: Plan, a: lang.Ast) -> Op {
+    if self.wrong != "" { return single(Me) }
+    match a {
+        Me => single(Me),
+        Down => several(E.Down),
+        Const(v) => single(Const(v)),
+        Text(form, parts) => {
+            let ops = parts.map(|_| single(Me))
+            let mut ops = ops
+            for i in 0..<parts.len() { ops[i] = self.op(parts[i]) }
+            let back = many(ops.reverse())
+            wrap(back.0, single(Text(form, back.1.reverse())))
+        },
+        Index(t, k) => {
+            let t = self.op(t)
+            let k = self.op(k)
+            if let Do(EnvAll, _) = t.e && k.one { return single(Do(Fn.Env, [k])) }
+            if let Const(Str(s)) = k.e { return quiet(Key(t, s, value.needle(s)), t.one) }
+            let (outer, ks) = many([k])
+            let t = up(t, outer.len())
+            wrap(outer, quiet(At(t, ks[0]), t.one))
+        },
+        Cut(t, lo, hi) => {
+            let t = self.op(t)
+            let lo = if let Some(x) = lo { self.op(x) } else { const(value.Null) }
+            let hi = if let Some(x) = hi { self.op(x) } else { const(value.Null) }
+            let (outer, ks) = many([lo, hi])
+            let t = up(t, outer.len())
+            wrap(outer, quiet(Cut(t, ks[0], ks[1]), t.one))
+        },
+        Each(t) => several(Each(self.op(t))),
+        Pipe(a, b) => {
+            let a = self.op(a)
+            let b = self.op(b)
+            if let Me = a.e { return b }
+            quiet(Pipe(a, b), a.one && b.one)
+        },
+        Comma(a, b) => {
+            let a = self.op(a)
+            let b = self.op(b)
+            several(Comma(a, b))
+        },
+        Neg(a) => {
+            let x = self.op(a)
+            if let Const(v) = x.e && value.is_number(v) { return const(value.negated(v)) }
+            let (outer, xs) = many([x])
+            wrap(outer, single(E.Neg(xs[0])))
+        },
+        List(None) => const(value.Arr([])),
+        List(Some(a)) => single(Collect(self.op(a))),
+        Object(ms) => {
+            let mut all: List[Op] = []
+            for (k, v) in ms {
+                all.push(self.op(k))
+                all.push(self.op(v))
+            }
+            let (outer, xs) = many(all)
+            let mut fixed: List[(Op, Op)] = []
+            for i in 0..<ms.len() { fixed.push((xs[i * 2], xs[i * 2 + 1])) }
+            wrap(outer, single(Object(fixed)))
+        },
+        Op(o, a, b) => self.operator(o, a, b),
+        If(c, a, b) => {
+            let c = self.op(c)
+            let a = self.op(a)
+            let b = if let Some(b) = b { self.op(b) } else { single(Me) }
+            let (outer, cs) = many([c])
+            let n = outer.len()
+            wrap(outer, quiet(If(cs[0], up(a, n), up(b, n)), a.one && b.one))
+        },
+        Try(a, h) => {
+            let a = self.op(a)
+            several(Try(a, if let Some(h) = h { Some(self.op(h)) } else { None }))
+        },
+        Reduce(src, ps, start, turn) => {
+            let src = self.op(src)
+            let start = self.op(start)
+            let (n, depth) = (self.scope.len(), self.depth)
+            self.bind("*item")
+            let turn = self.unpack(ps, |mut p: Plan| p.op(turn))
+            self.leave(n, depth)
+            quiet(Reduce(src, start, turn), start.one)
+        },
+        Foreach(src, ps, start, turn, shown) => {
+            let src = self.op(src)
+            let start = self.op(start)
+            let (n, depth) = (self.scope.len(), self.depth)
+            self.bind("*item")
+            // what is shown runs on each new state, with the same names
+            let turn_op = self.unpack(ps, |mut p: Plan| p.op(turn))
+            let shown_op = if let Some(s) = shown { self.unpack(ps, |mut p: Plan| p.op(s)) } else { single(Me) }
+            self.leave(n, depth)
+            several(Foreach(src, start, turn_op, shown_op))
+        },
+        As(src, ps, body) => {
+            let src = self.op(src)
+            let (n, depth) = (self.scope.len(), self.depth)
+            self.bind("*item")
+            let body = self.unpack(ps, |mut p: Plan| p.op(body))
+            self.leave(n, depth)
+            quiet(As(src, body), src.one && body.one)
+        },
+        Def(f, rest) => {
+            let (n, depth) = (self.scope.len(), self.depth)
+            self.define(f)
+            let r = self.op(rest)
+            self.leave(n, depth)
+            r
+        },
+        Var(name) => self.variable(name),
+        Format(f) => single(Do(Format, [const(value.Str(f))])),
+        Label(name, body) => {
+            let (n, depth) = (self.scope.len(), self.depth)
+            self.bind("*label-" + name)
+            let b = self.op(body)
+            self.leave(n, depth)
+            several(Label(b))
+        },
+        Break(name) => match self.place("*label-" + name) {
+            Some(d) => several(Break(d)),
+            None => self.fail("$*label-{name} is not defined"),
+        },
+        Call(name, args) => self.call(name, args),
+    }
+}
+
+// How many places out the variable `name` is.
+fn place(self: Plan, name: Str) -> Option[Int] {
+    let mut i = self.scope.len() - 1
+    while i >= 0 {
+        if self.scope[i].count == -1 && self.scope[i].name == name { return Some(self.depth - 1 - self.scope[i].depth) }
+        i = i - 1
+    }
+    None
+}
+
+fn variable(mut self: Plan, name: Str) -> Op {
+    let mut i = self.scope.len() - 1
+    while i >= 0 {
+        let s = self.scope[i]
+        if s.count < 0 && s.name == "$" + name {
+            return if s.count == -2 { const(self.data[s.id]) } else { single(Var(self.depth - 1 - s.depth)) }
+        }
+        i = i - 1
+    }
+    if let Some(v) = self.named.get(name) { return const(v) }
+    if name == "ENV" { return single(Do(EnvAll, [])) }
+    self.fail("${name} is not defined")
+}
+
+// Binds what the patterns name in the variable just bound, for `body`.
+fn unpack(mut self: Plan, ps: List[lang.Pat], body: fn(mut Plan) -> Op) -> Op {
+    if ps.len() == 1 {
+        if let Name(s) = ps[0] {
+            let last = self.scope.len() - 1
+            self.scope[last].name = "$" + s
+            return body(mut self)
+        }
+        return self.pattern(ps[0], 0, [], body)
+    }
+    let mut names: List[Str] = []
+    for p in ps { names = names + pattern_names(p) }
+    names = names.distinct()
+    let mut ways: List[Op] = []
+    for p in ps {
+        let (n, depth) = (self.scope.len(), self.depth)
+        for s in names { self.bind("$" + s) }
+        let mut way = self.pattern(p, names.len(), [], body)
+        for _ in names { way = quiet(As(const(value.Null), way), way.one) }
+        self.leave(n, depth)
+        ways.push(way)
+    }
+    quiet(Ways(ways), ways.all(|w| w.one))
+}
+
+fn pattern_names(p: lang.Pat) -> List[Str] {
+    match p {
+        Name(s) => [s],
+        Items(ps) => ps.flat_map(pattern_names),
+        Members(ms) => ms.flat_map(|m| (if m.1 != "" { [m.1] } else { [] }) + (if let Some(q) = m.2 { pattern_names(q) } else { [] })),
+    }
+}
+
+// Binds the names of `p` in the variable `d` places out, then those of
+// `rest`, each with the depth its variable is at, and then plans `body`.
+fn pattern(mut self: Plan, p: lang.Pat, d: Int, rest: List[(lang.Pat, Int)], body: fn(mut Plan) -> Op) -> Op {
+    let from = self.depth - 1 - d
+    let mut todo: List[(Op, Str, Option[lang.Pat])] = []
+    match p {
+        Name(s) => {
+            let v = single(Var(d))
+            self.bind("$" + s)
+            let b = self.others(rest, body)
+            return quiet(As(v, b), b.one)
+        },
+        Items(ps) => {
+            for i in 0..<ps.len() { todo.push((const(value.Int(i)), "", Some(ps[i]))) }
+        },
+        Members(ms) => {
+            for m in ms { todo.push((self.op(m.0), m.1, m.2)) }
+        },
+    }
+    self.fields(todo, 0, from, self.depth, rest, body)
+}
+
+fn others(mut self: Plan, rest: List[(lang.Pat, Int)], body: fn(mut Plan) -> Op) -> Op {
+    if rest.is_empty() { return body(mut self) }
+    self.pattern(rest[0].0, self.depth - 1 - rest[0].1, rest.skip(1), body)
+}
+
+fn fields(mut self: Plan, todo: List[(Op, Str, Option[lang.Pat])], i: Int, from: Int, base: Int, rest: List[(lang.Pat, Int)], body: fn(mut Plan) -> Op) -> Op {
+    if i == todo.len() { return self.others(rest, body) }
+    // the key was planned where the pattern starts, with fewer names
+    let (key, name, inside) = todo[i]
+    let whole = self.depth - 1 - from
+    let key = up(key, self.depth - base)
+    self.bind("*key")
+    let v = single(Var(whole + 1))
+    let taken = quiet(At(v, single(Var(0))), true)
+    self.bind(if name != "" { "$" + name } else { "*part" })
+    let b = if let Some(q) = inside {
+        // this pattern first, then the rest of these fields
+        let left = todo
+        self.pattern(q, 0, [], |mut p: Plan| p.fields(left, i + 1, from, base, rest, body))
+    } else { self.fields(todo, i + 1, from, base, rest, body) }
+    let inner = quiet(As(taken, b), b.one)
+    quiet(As(key, inner), key.one && inner.one)
+}
+
+fn define(mut self: Plan, f: lang.Fun) {
+    let id = self.funs.len()
+    self.funs.push(Fun { body: single(Me), one: true, again: false, name: f.name })
+    self.scope.push(Slot { name: f.name, count: f.params.len(), id, depth: self.depth })
+    let mut b = self.body(f)
+    if !b.one {
+        let again = self.funs[id].again
+        self.funs[id].one = false
+        if again { b = self.body(f) }
+    }
+    self.funs[id].body = b
+}
+
+fn body(mut self: Plan, f: lang.Fun) -> Op {
+    let (n, depth) = (self.scope.len(), self.depth)
+    for p in f.params {
+        self.bind(if p.starts_with("$") { p.slice(1, p.len()) } else { p })
+    }
+    let mut values: List[Int] = []
+    for i in 0..<f.params.len() {
+        if f.params[i].starts_with("$") {
+            values.push(self.depth - 1 - (depth + i))
+            self.bind(f.params[i])
+        }
+    }
+    let mut b = self.op(f.body)
+    for d in values.reverse() { b = several(As(several(Arg(d)), b)) }
+    self.leave(n, depth)
+    b
+}
+
+fn call(mut self: Plan, name: Str, args: List[lang.Ast]) -> Op {
+    let count = args.len()
+    let mut i = self.scope.len() - 1
+    while i >= 0 {
+        let s = self.scope[i]
+        if s.name == name && s.count == -1 && count == 0 { return several(Arg(self.depth - 1 - s.depth)) }
+        if s.name == name && s.count == count {
+            self.funs[s.id].again = true
+            let one = self.funs[s.id].one
+            let mut ops: List[Op] = []
+            for a in args { ops.push(self.op(a)) }
+            return quiet(Call(s.id, self.depth - s.depth, ops), one)
+        }
+        i = i - 1
+    }
+    let mut ops: List[Op] = []
+    for a in args { ops.push(self.op(a)) }
+    if let Some(f) = native(name, count) {
+        let (outer, xs) = many(ops)
+        return wrap(outer, single(Do(f, xs)))
+    }
+    match (name, count) {
+        ("empty", 0) => { return several(Empty) },
+        ("select", 1) => { return several(Select(ops[0])) },
+        ("map", 1) => { return single(Collect(quiet(Pipe(several(Each(single(Me))), ops[0]), false))) },
+        ("recurse", 0) => { return several(E.Down) },
+        ("recurse", 1) => { return several(Recurse(ops[0])) },
+        ("range", 1) => {
+            let (outer, xs) = many(ops)
+            return wrap(outer, several(Range(const(value.Int(0)), xs[0], const(value.Int(1)))))
+        },
+        ("range", 2) => {
+            let (outer, xs) = many(ops)
+            return wrap(outer, several(Range(xs[0], xs[1], const(value.Int(1)))))
+        },
+        ("range", 3) => {
+            let (outer, xs) = many(ops)
+            return wrap(outer, several(Range(xs[0], xs[1], xs[2])))
+        },
+        ("first", 1) => { return several(First(ops[0])) },
+        ("_limit", 2) | ("limit", 2) => {
+            let (outer, xs) = many([ops[0]])
+            return wrap(outer, several(Limit(xs[0], up(ops[1], outer.len()))))
+        },
+        ("path", 1) => { return several(Paths(ops[0])) },
+        ("del", 1) => { return single(Del(ops[0])) },
+        ("sort_by", 1) => { return single(SortBy(InOrder, ops[0])) },
+        ("group_by", 1) => { return single(SortBy(Groups, ops[0])) },
+        ("unique_by", 1) => { return single(SortBy(Once, ops[0])) },
+        ("min_by", 1) => { return single(SortBy(Least, ops[0])) },
+        ("max_by", 1) => { return single(SortBy(Most, ops[0])) },
+        ("any", 0) => { return single(AnyAll(true, several(Each(single(Me))), single(Me))) },
+        ("all", 0) => { return single(AnyAll(false, several(Each(single(Me))), single(Me))) },
+        ("any", 1) => { return single(AnyAll(true, several(Each(single(Me))), ops[0])) },
+        ("all", 1) => { return single(AnyAll(false, several(Each(single(Me))), ops[0])) },
+        ("any", 2) => { return single(AnyAll(true, ops[0], ops[1])) },
+        ("all", 2) => { return single(AnyAll(false, ops[0], ops[1])) },
+        ("isempty", 1) => {
+            // false at the first value, true when there is none
+            let f = several(First(several(Comma(quiet(Pipe(ops[0], const(value.Bool(false))), ops[0].one), const(value.Bool(true))))))
+            return f
+        },
+        ("inputs", 0) => { return several(Inputs) },
+        ("null", 0) => { return const(value.Null) },
+        ("true", 0) => { return const(value.Bool(true)) },
+        ("false", 0) => { return const(value.Bool(false)) },
+        ("env", 0) => { return single(Do(EnvAll, [])) },
+        _ => {},
+    }
+    let key = "{name}/{count}"
+    if self.known.is_empty() {
+        match lang.definitions(library()) {
+            Ok(fs) => {
+                for f in fs { self.known["{f.name}/{f.params.len()}"] = f }
+            },
+            Err(e) => { return self.fail("library: {e}") },
+        }
+    }
+    let Some(f) = self.known.get(key) else { return self.fail("{key} is not defined") }
+    if !self.made.contains(key) {
+        // planned as if it stood alone
+        let (scope, depth) = (self.scope, self.depth)
+        self.scope = []
+        self.depth = 0
+        self.made[key] = self.funs.len()
+        self.define(f)
+        self.scope = scope
+        self.depth = depth
+    }
+    let id = self.made[key]
+    quiet(Call(id, -1, ops), self.funs[id].one)
+}
+
+fn operator(mut self: Plan, o: Str, a: lang.Ast, b: lang.Ast) -> Op {
+    let x = self.op(a)
+    let y = self.op(b)
+    match o {
+        "|=" => { return single(Set(o, x, y)) },
+        "//" => { return quiet(Alt(x, y), x.one && y.one) },
+        "and" | "or" => {
+            if x.one && y.one {
+                return single(if o == "and" { And(x, y) } else { Or(x, y) })
+            }
+            let (outer, xs) = many([x])
+            let y = up(y, outer.len())
+            // `y` runs only when `x` does not decide
+            let (inner, ys) = many([y])
+            let test = wrap(inner, single(And(ys[0], ys[0])))
+            let (t, f) = (const(value.Bool(true)), const(value.Bool(false)))
+            return wrap(outer, several(if o == "and" { If(xs[0], test, f) } else { If(xs[0], t, test) }))
+        },
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "//=" => {
+            let (outer, ys) = many([y])
+            return wrap(outer, single(Set(o, up(x, outer.len()), ys[0])))
+        },
+        _ => {},
+    }
+    self.many_math(o, x, y)
+}
+
+fn many_math(mut self: Plan, o: Str, x: Op, y: Op) -> Op {
+    let (outer, xs) = many([y, x])
+    let (b, a) = (xs[0], xs[1])
+    let e = match o {
+        "+" => Math(Arith.Add, a, b),
+        "-" => Math(Sub, a, b),
+        "*" => Math(Mul, a, b),
+        "/" => Math(Div, a, b),
+        "%" => Math(Rem, a, b),
+        "==" => Test(Eq, a, b),
+        "!=" => Test(Ne, a, b),
+        "<" => Test(Lt, a, b),
+        "<=" => Test(Le, a, b),
+        ">" => Test(Gt, a, b),
+        _ => Test(Ge, a, b),
+    }
+    wrap(outer, single(e))
+}
+
+// Steps that give one value each in the place of `ops`: the ones that give
+// several, outermost first, are run before and kept in variables.
+fn many(ops: List[Op]) -> (List[Op], List[Op]) {
+    let mut outer: List[Op] = []
+    for x in ops {
+        if !x.one { outer.push(up(x, outer.len())) }
+    }
+    let n = outer.len()
+    if n == 0 { return (outer, ops) }
+    let mut inner: List[Op] = []
+    let mut k = 0
+    for x in ops {
+        if x.one { inner.push(up(x, n)) } else {
+            inner.push(single(Var(n - 1 - k)))
+            k = k + 1
+        }
+    }
+    (outer, inner)
+}
+
+fn wrap(outer: List[Op], body: Op) -> Op {
+    let mut b = body
+    for x in outer.reverse() { b = several(As(x, b)) }
+    b
+}
+
+fn up(x: Op, n: Int) -> Op {
+    if n == 0 { return x }
+    match x.e {
+        Me | Const(_) => x,
+        Var(d) => quiet(Var(d + n), true),
+        _ => quiet(E.Up(n, x), x.one),
+    }
+}
+
+// Limen has no way to name an ambiguous variant of another module.
+pub fn plus() -> Arith { Arith.Add }

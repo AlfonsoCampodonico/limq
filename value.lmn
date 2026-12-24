@@ -1,0 +1,679 @@
+// The values a filter works on.
+use json
+use list
+use tape
+
+pub enum V {
+    Null,
+    Bool(Bool),
+    // up to 2^53 either way
+    Int(Int),
+    Num(Float),
+    // a number as the input has it, where a Float would lose some of it
+    Lit(Str),
+    Str(Str),
+    Arr(List[V]),
+    // a few members, in order
+    Obj(List[F]),
+    // many of them
+    Big(Map[Str, V]),
+    // an array or object still on its tape; the list has one Doc
+    Raw(List[Doc], Int),
+}
+
+pub struct F {
+    pub k: Str,
+    pub v: V,
+}
+
+pub struct Doc {
+    pub b: Bytes,
+    pub t: List[Int],
+}
+
+// How many members an Obj has at most.
+fn few() -> Int { 16 }
+
+pub fn exact() -> Int { 9007199254740992 }
+
+// ---------- from the tape ----------
+
+// The value at `i` of the tape.
+pub fn at(d: List[Doc], i: Int) -> V {
+    let w = d[0].t[i]
+    let k = w & 15
+    if k == tape.text() { return Str(tape.string(d[0].b, w >> 8)) }
+    if k == tape.whole() { return whole(d[0].b, w >> 8) }
+    if k >= tape.array() { return Raw(d, i) }
+    if k == tape.odd() { return odd(d[0].b, w >> 8) }
+    if k >= tape.plain() {
+        let b = d[0].b
+        let from = w >> 8
+        let s = b.slice(from, number_end(b, from)).to_str()
+        return Lit(s)
+    }
+    if k == tape.yes() { Bool(true) } else if k == tape.no() { Bool(false) } else { Null }
+}
+
+// A number written in a way of its own: `1e5`, `+1`, `.5`, `nan`.
+pub fn odd(b: Bytes, from: Int) -> V {
+    let s = b.slice(from, tape.token(b, from)).to_str()
+    let t = s.to_lower()
+    if t.contains("n") {
+        return Num(if t.contains("nan") { 0.0 / 0.0 } else if t.starts_with("-") { -1.0 / 0.0 } else { 1.0 / 0.0 })
+    }
+    Lit(canonical(s))
+}
+
+fn whole(b: Bytes, from: Int) -> V {
+    let neg = b[from] == 45
+    let mut i = if neg { from + 1 } else { from }
+    let start = i
+    let mut n = 0
+    while true {
+        let c = b[i] - 48
+        if c < 0 || c > 9 { break }
+        n = n * 10 + c
+        i = i + 1
+    }
+    if n > exact() { return Lit(b.slice(from, i).to_str()) }
+    Int(if neg { 0 - n } else { n })
+}
+
+pub fn number_end(b: Bytes, from: Int) -> Int {
+    let mut i = tape.digits(b, from + 1)
+    if b[i] == 46 { i = tape.digits(b, i + 1) }
+    if b[i] | 32 == 101 { i = tape.digits(b, i + 2) }
+    i
+}
+
+// The text of a number, `null`, `true` or `false`, for a message.
+pub fn brief(v: V) -> Str {
+    match v {
+        Bool(b) => "{b}",
+        Int(n) => n.to_str(),
+        Num(x) => show(x),
+        Lit(s) => s,
+        _ => "null",
+    }
+}
+
+// `v` with the other sign. Zeros written out lose theirs, as in jq.
+pub fn negated(v: V) -> V {
+    match v {
+        Int(n) if n != 0 => Int(0 - n),
+        Lit(s) => {
+            if s.starts_with("-") { return Lit(s.slice(1, s.len())) }
+            if read_float(s) == 0.0 && !s.contains("E") { return v }
+            Lit("-" + s)
+        },
+        _ => Num(0.0 - float(v)),
+    }
+}
+
+// A number written the way jq writes one it has only passed on: the digits
+// kept as they are, `1.50e3` as `1.50E+3`, and `1e-3` as `0.001`.
+pub fn canonical(s: Str) -> Str {
+    let neg = s.starts_with("-")
+    let t = if neg || s.starts_with("+") { s.slice(1, s.len()) } else { s }.to_lower()
+    let e = t.index_of("e") ?? t.len()
+    let dot = t.slice(0, e).index_of(".") ?? e
+    let mut digits = t.slice(0, dot) + t.slice(dot + 1, e)
+    let power = (t.slice(e + 1, t.len()).replace("+", "").parse_int() ?? 0) - (e - dot - 1).max(0)
+    let mut z = 0
+    while z < digits.len() - 1 && digits.slice(z, z + 1) == "0" { z = z + 1 }
+    digits = digits.slice(z, digits.len())
+    let n = digits.len()
+    let tens = power + n - 1
+    let body = if power <= 0 && tens >= -6 {
+        if power == 0 { digits } else if n + power > 0 { digits.slice(0, n + power) + "." + digits.slice(n + power, n) } else { "0." + "0000000".slice(0, 0 - n - power) + digits }
+    } else {
+        digits.slice(0, 1) + (if n > 1 { "." + digits.slice(1, n) } else { "" }) + "E" + (if tens < 0 { "" } else { "+" }) + tens.to_str()
+    }
+    if neg { "-" + body } else { body }
+}
+
+// A number of a filter's text.
+pub fn literal(s: Str) -> V {
+    match s.parse_int() {
+        Some(n) if n <= exact() => Int(n),
+        _ => Lit(canonical(if s.starts_with(".") { "0" + s } else { s })),
+    }
+}
+
+// Where the member `key` of the object at `i` has its value, -1 for none.
+pub fn raw_find(d: List[Doc], i: Int, key: Str, needle: Int) -> Int {
+    let w = d[0].t[i]
+    let mut k = i + 2
+    let mut found = -1
+    let mut left = d[0].t[i + 1] >> 36
+    let n = key.len()
+    let last = d[0].t[i + 1] & 0xfffffffff - 1
+    while k < last {
+        let at = (d[0].t[k] >> 8) + 1
+        if named(d[0].b, at, key, n, needle) {
+            if w & tape.twice() == 0 { return k + 1 }
+            found = k + 1
+        }
+        let e = d[0].t[k + 1] & 15
+        k = if e == 7 || e == 8 { d[0].t[k + 2] & 0xfffffffff } else { k + 2 }
+    }
+    found
+}
+
+// The first eight bytes of a key and the quote after it, as `named` wants
+// them; 0 when the key has bytes that may be written another way.
+pub fn needle(key: Str) -> Int {
+    let b = tape.padded(key + "\"")
+    for i in 0..<key.len() {
+        if b[i] < 32 || b[i] > 126 || b[i] == 34 || b[i] == 92 { return 0 }
+    }
+    if key.len() >= 8 { b.i64_le(0) } else {
+        b.i64_le(0) & (if key.len() == 7 { -1 } else { (1 << ((key.len() + 1) * 8)) - 1 })
+    }
+}
+
+// Whether the string whose text starts at `at` is `key`.
+fn named(b: Bytes, at: Int, key: Str, n: Int, needle: Int) -> Bool {
+    let w = b.i64_le(at)
+    if needle != 0 {
+        if n < 8 {
+            if (w ^ needle) << (56 - n * 8) == 0 { return true }
+        } else if w == needle && b[at + n] == 34 && same(b, at, key.to_bytes(), n) { return true }
+        // the key may still be there with an escape
+        if !escaped(b, at, w) { return false }
+    }
+    tape.string(b, at - 1) == key
+}
+
+fn escaped(b: Bytes, at: Int, w: Int) -> Bool {
+    let mut w = w
+    let mut i = at
+    while true {
+        let z = tape.ends(w)
+        if z != 0 {
+            let c = b[i + tape.first(z)]
+            return c != 34
+        }
+        i = i + 8
+        w = b.i64_le(i)
+    }
+    false
+}
+
+fn same(b: Bytes, at: Int, key: Bytes, n: Int) -> Bool {
+    let mut k = 8
+    while k + 8 <= n {
+        if b.i64_le(at + k) != key.i64_le(k) { return false }
+        k = k + 8
+    }
+    n == 8 || b.i64_le(at + n - 8) == key.i64_le(n - 8)
+}
+
+// Whether an object on its tape has a key twice.
+pub fn repeats(v: V) -> Bool {
+    match v {
+        Raw(d, i) => d[0].t[i] & tape.twice() != 0,
+        _ => false,
+    }
+}
+
+// Where the first value in the array or object at `i` is, -1 for none.
+pub fn start(d: List[Doc], i: Int) -> Int {
+    if d[0].t[i + 1] >> 36 == 0 { return -1 }
+    if d[0].t[i] & 15 == tape.object() { i + 3 } else { i + 2 }
+}
+
+// Where the one after that at `at` is.
+pub fn after(d: List[Doc], i: Int, at: Int) -> Int {
+    let k = tape.next(d[0].t, at)
+    if k >= d[0].t[i + 1] & 0xfffffffff - 1 { return -1 }
+    if d[0].t[i] & 15 == tape.object() { k + 1 } else { k }
+}
+
+// ---------- shape ----------
+
+// `v` with its own level made: Null to Big, never Raw.
+pub fn made(v: V) -> V {
+    match v {
+        Raw(d, i) => {
+            let w = d[0].t[i]
+            let last = d[0].t[i + 1] & 0xfffffffff - 1
+            let mut k = i + 2
+            if w & 15 == tape.array() {
+                let mut xs: List[V] = []
+                while k < last {
+                    xs.push(at(d, k))
+                    k = tape.next(d[0].t, k)
+                }
+                Arr(xs)
+            } else {
+                let mut o = Obj([])
+                let plain = w & tape.twice() == 0 && d[0].t[i + 1] >> 36 <= few()
+                let mut fs: List[F] = []
+                while k < last {
+                    let key = tape.string(d[0].b, d[0].t[k] >> 8)
+                    let v = at(d, k + 1)
+                    if plain { fs.push(F { k: key, v }) } else { o.set(key, v) }
+                    k = tape.next(d[0].t, k + 1)
+                }
+                if plain { Obj(fs) } else { o }
+            }
+        },
+        _ => v,
+    }
+}
+
+pub fn list_of(v: V) -> Option[List[V]] {
+    match v {
+        Arr(xs) => Some(xs),
+        Raw(d, i) if d[0].t[i] & 15 == tape.array() => match made(v) {
+            Arr(xs) => Some(xs),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn is_list(v: V) -> Bool {
+    match v {
+        Arr(_) => true,
+        Raw(d, i) => d[0].t[i] & 15 == tape.array(),
+        _ => false,
+    }
+}
+
+pub fn is_object(v: V) -> Bool {
+    match v {
+        Obj(_) | Big(_) => true,
+        Raw(d, i) => d[0].t[i] & 15 == tape.object(),
+        _ => false,
+    }
+}
+
+// The members of an object, in order; none for anything else.
+pub fn members(v: V) -> List[F] {
+    match v {
+        Obj(fs) => fs,
+        Big(m) => m.entries().map(|e| F { k: e.0, v: e.1 }),
+        Raw(..) => match made(v) {
+            Raw(..) => [],
+            o => members(o),
+        },
+        _ => [],
+    }
+}
+
+pub fn object(fs: List[F]) -> V {
+    if fs.len() <= few() { return Obj(fs) }
+    let mut m: Map[Str, V] = map()
+    for f in fs { m[f.k] = f.v }
+    Big(m)
+}
+
+// The member `key`, Null when there is none. `v` is an object.
+pub fn get(v: V, key: Str, needle: Int) -> V {
+    match v {
+        Raw(d, i) => {
+            let k = raw_find(d, i, key, needle)
+            if k < 0 { Null } else { at(d, k) }
+        },
+        Obj(fs) => {
+            for i in 0..<fs.len() {
+                if fs[i].k == key { return fs[i].v }
+            }
+            Null
+        },
+        Big(m) => m.get(key) ?? Null,
+        _ => Null,
+    }
+}
+
+pub fn has(v: V, key: Str) -> Bool {
+    match v {
+        Raw(d, i) => raw_find(d, i, key, needle(key)) >= 0,
+        Obj(fs) => fs.any(|f| f.k == key),
+        Big(m) => m.contains(key),
+        _ => false,
+    }
+}
+
+// Sets a member, the last one when it is new.
+pub fn set(mut self: V, key: Str, v: V) {
+    self.open()
+    let mut full = false
+    match self {
+        Obj(_) => { full = put(mut self, key, v) },
+        _ => put_big(mut self, key, v),
+    }
+    if full {
+        let mut m: Map[Str, V] = map()
+        for f in members(self) { m[f.k] = f.v }
+        m[key] = v
+        self = Big(m)
+    }
+}
+
+// Makes `self`'s own level in place.
+pub fn open(mut self: V) {
+    if let Raw(..) = self { self = made(self) }
+}
+
+// Takes the value out of a place, and leaves Null.
+pub fn take(mut v: V) -> V {
+    let mut out = Null
+    (out, v) = (v, Null)
+    out
+}
+
+fn put(mut o: V, key: Str, v: V) -> Bool {
+    let held = take(mut o)
+    match held {
+        Obj(fs) => {
+            let mut fs = fs
+            for i in 0..<fs.len() {
+                if fs[i].k == key {
+                    fs[i].v = v
+                    o = Obj(fs)
+                    return false
+                }
+            }
+            if fs.len() == few() {
+                o = Obj(fs)
+                return true
+            }
+            fs.push(F { k: key, v })
+            o = Obj(fs)
+        },
+        x => { o = x },
+    }
+    false
+}
+
+fn put_big(mut o: V, key: Str, v: V) {
+    let held = take(mut o)
+    match held {
+        Big(m) => {
+            let mut m = m
+            m[key] = v
+            o = Big(m)
+        },
+        x => { o = x },
+    }
+}
+
+pub fn count(v: V) -> Int {
+    match v {
+        Arr(xs) => xs.len(),
+        Obj(fs) => fs.len(),
+        Big(m) => m.len(),
+        Raw(d, i) => {
+            let n = d[0].t[i + 1] >> 36
+            if n == 0x7ffffff || d[0].t[i] & tape.twice() != 0 { count(made(v)) } else { n }
+        },
+        _ => 0,
+    }
+}
+
+// ---------- numbers ----------
+
+pub fn is_number(v: V) -> Bool {
+    match v {
+        Int(_) | Num(_) | Lit(_) => true,
+        _ => false,
+    }
+}
+
+pub fn float(v: V) -> Float {
+    match v {
+        Int(n) => n.to_float(),
+        Num(x) => x,
+        Lit(s) => read_float(s),
+        _ => 0.0,
+    }
+}
+
+// Numbers past the range of a Float are its largest, as in jq.
+pub fn read_float(s: Str) -> Float {
+    let x = s.parse_float() ?? 0.0
+    if x - x == 0.0 { x } else if x < 0.0 { 0.0 - 1.7976931348623157e308 } else { 1.7976931348623157e308 }
+}
+
+// `x`, as an Int when it is one.
+pub fn number(x: Float) -> V {
+    let n = x.to_int()
+    if n < exact() && n > 0 - exact() && n.to_float() == x && (n != 0 || 1.0 / x > 0.0) { Int(n) } else { Num(x) }
+}
+
+pub fn int(n: Int) -> V {
+    if n <= exact() && n >= 0 - exact() { Int(n) } else { Num(n.to_float()) }
+}
+
+// The text of a number a filter made: the fewest digits that read back.
+pub fn show(x: Float) -> Str {
+    if x != x { return "null" }
+    if x - x != 0.0 {
+        return if x < 0.0 { "-1.7976931348623157e+308" } else { "1.7976931348623157e+308" }
+    }
+    if x == 0.0 {
+        return if 1.0 / x < 0.0 { "-0" } else { "0" }
+    }
+    let s = json.stringify(json.Num(x))
+    let size = x.abs()
+    if size >= 0.0001 && size < 1000000000000000.0 { return s }
+    // the digits, and where the point goes
+    let neg = x < 0.0
+    let t = if neg { s.slice(1, s.len()) } else { s }
+    let e = t.index_of("e") ?? t.len()
+    let dot = t.slice(0, e).index_of(".") ?? e
+    let mut ds = t.slice(0, dot) + t.slice(dot + 1, e)
+    let mut point = dot + (if e < t.len() { t.slice(e + 1, t.len()).replace("+", "") } else { "0" }.parse_int() ?? 0)
+    while ds.starts_with("0") {
+        ds = ds.slice(1, ds.len())
+        point = point - 1
+    }
+    while ds.ends_with("0") { ds = ds.slice(0, ds.len() - 1) }
+    if size < 2.3e-308 { (ds, point) = least(ds, point, size) }
+    let n = ds.len()
+    let body = if point <= -4 || point > n + 15 {
+        let p = point - 1
+        let q = p.abs().to_str()
+        ds.slice(0, 1) + (if n > 1 { "." + ds.slice(1, n) } else { "" }) + (if p < 0 { "e-" } else { "e+" }) + (if q.len() < 2 { "0" } else { "" }) + q
+    } else if point <= 0 { "0." + "0000".slice(0, 0 - point) + ds } else if point >= n { ds + "0000000000000000".slice(0, point - n) } else { ds.slice(0, point) + "." + ds.slice(point, n) }
+    if neg { "-" + body } else { body }
+}
+
+// The smallest numbers have fewer digits than others: drop the ones they lack.
+fn least(ds: Str, point: Int, x: Float) -> (Str, Int) {
+    for k in 1..<ds.len() {
+        let d = ds.slice(0, k).parse_int() ?? 0
+        // the nearer one first
+        for c in if ds.slice(k, k + 1) >= "5" { [d + 1, d] } else { [d, d + 1] } {
+            let t = c.to_str()
+            if (t + "e" + (point - k).to_str()).parse_float() == Some(x) {
+                return (if t.ends_with("0") { t.replace("0", "") } else { t }, point + t.len() - k)
+            }
+        }
+    }
+    (ds, point)
+}
+
+// ---------- order ----------
+
+fn rank(v: V) -> Int {
+    match v {
+        Null => 0,
+        Bool(b) => if b { 2 } else { 1 },
+        Int(_) | Num(_) | Lit(_) => 3,
+        Str(_) => 4,
+        Raw(d, i) => if d[0].t[i] & 15 == tape.array() { 5 } else { 6 },
+        Arr(_) => 5,
+        Obj(_) | Big(_) => 6,
+    }
+}
+
+// Below 0, 0 or above it: jq's order of all values.
+// Two numbers as they are written that are the same Float: jq still tells
+// 13911860366432393 from 13911860366432392.
+fn digits_of(s: Str, t: Str) -> Int {
+    let (x, p) = scaled(s)
+    let (y, q) = scaled(t)
+    if x == "" || y == "" {
+        return if x == y { 0 } else if x == "" {
+            if t.starts_with("-") { 1 } else { -1 }
+        } else {
+            if s.starts_with("-") { -1 } else { 1 }
+        }
+    }
+    // the same size or the Floats would differ, but for the very edge
+    let c = if p != q {
+        if p < q { -1 } else { 1 }
+    } else if x == y { 0 } else if x < y { -1 } else { 1 }
+    if s.starts_with("-") { 0 - c } else { c }
+}
+
+// The digits of a number without zeros around them, and where its point is.
+fn scaled(s: Str) -> (Str, Int) {
+    let t = if s.starts_with("-") { s.slice(1, s.len()) } else { s }.to_lower()
+    let e = t.index_of("e") ?? t.len()
+    let dot = t.slice(0, e).index_of(".") ?? e
+    let mut ds = t.slice(0, dot) + (if dot < e { t.slice(dot + 1, e) } else { "" })
+    let mut p = dot + (if e < t.len() { t.slice(e + 1, t.len()).replace("+", "").parse_int() ?? 0 } else { 0 })
+    while ds.starts_with("0") {
+        ds = ds.slice(1, ds.len())
+        p = p - 1
+    }
+    while ds.ends_with("0") { ds = ds.slice(0, ds.len() - 1) }
+    (ds, p)
+}
+
+pub fn compare(a: V, b: V) -> Int {
+    match (a, b) {
+        (Int(x), Int(y)) => {
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        },
+        (Str(x), Str(y)) => {
+            return if x == y { 0 } else if x < y { -1 } else { 1 }
+        },
+        _ => {},
+    }
+    let (r, s) = (rank(a), rank(b))
+    if r != s {
+        return if r < s { -1 } else { 1 }
+    }
+    if r < 3 { return 0 }
+    if r == 3 {
+        let (x, y) = (float(a), float(b))
+        // NaN is less than any number, itself too
+        if x == y && let Lit(s) = a && let Lit(t) = b && s != t { return digits_of(s, t) }
+        return if x < y || x != x { -1 } else if x == y { 0 } else { 1 }
+    }
+    if r == 5 {
+        let (x, y) = (list_of(a) ?? [], list_of(b) ?? [])
+        for i in 0..<x.len().min(y.len()) {
+            let c = compare(x[i], y[i])
+            if c != 0 { return c }
+        }
+        return if x.len() < y.len() { -1 } else if x.len() > y.len() { 1 } else { 0 }
+    }
+    let x = members(a).sort_by(|f| f.k)
+    let y = members(b).sort_by(|f| f.k)
+    for i in 0..<x.len().min(y.len()) {
+        if x[i].k != y[i].k {
+            return if x[i].k < y[i].k { -1 } else { 1 }
+        }
+    }
+    if x.len() != y.len() {
+        return if x.len() < y.len() { -1 } else { 1 }
+    }
+    for i in 0..<x.len() {
+        let c = compare(x[i].v, y[i].v)
+        if c != 0 { return c }
+    }
+    0
+}
+
+pub fn same_value(a: V, b: V) -> Bool {
+    match (a, b) {
+        (Str(x), Str(y)) => x == y,
+        (Int(x), Int(y)) => x == y,
+        (Null, Null) => true,
+        _ => compare(a, b) == 0,
+    }
+}
+
+pub fn truthy(v: V) -> Bool {
+    match v {
+        Null => false,
+        Bool(b) => b,
+        _ => true,
+    }
+}
+
+pub struct Keyed {
+    pub key: V,
+    pub v: V,
+}
+
+// `xs` in the order of their keys, those with equal keys as they were.
+pub fn sorted(xs: List[Keyed]) -> List[Keyed] {
+    let mut ints = true
+    let mut texts = true
+    let mut numbers = true
+    for x in xs {
+        match x.key {
+            Int(_) => { texts = false },
+            Str(_) => {
+                ints = false
+                numbers = false
+            },
+            Num(f) if f == f => {
+                texts = false
+                ints = false
+            },
+            Lit(_) => {
+                texts = false
+                ints = false
+            },
+            _ => {
+                ints = false
+                texts = false
+                numbers = false
+            },
+        }
+    }
+    if ints {
+        return xs.sort_by(|x| match x.key {
+            Int(n) => n,
+            _ => 0,
+        })
+    }
+    if texts {
+        return xs.sort_by(|x| match x.key {
+            Str(s) => s,
+            _ => "",
+        })
+    }
+    if numbers { return xs.sort_by(|x| float(x.key)) }
+    list.sort_by(xs, |a, b| compare(a.key, b.key) < 0)
+}
+
+pub fn type_name(v: V) -> Str {
+    match rank(v) {
+        0 => "null",
+        1 | 2 => "boolean",
+        3 => "number",
+        4 => "string",
+        5 => "array",
+        _ => "object",
+    }
+}
+
+test "numbers as jq writes them" {
+    for (x, s) in [(1e17, "1e+17"), (1e15, "1000000000000000"), (1e16, "1e+16"), (123456789012345680.0, "123456789012345680"), (0.00001234, "1.234e-05"), (0.0001234, "0.0001234"), (1.25e20, "1.25e+20"), (-1.5, "-1.5"), (0.1 + 0.2, "0.30000000000000004")] {
+        assert_eq(show(x), s)
+    }
+    for (x, s) in [("0.0000001", "1E-7"), ("0.0000010", "0.0000010"), ("12e-3", "0.012"), ("1.5e3", "1.5E+3"), ("1e0", "1"), ("12E1", "1.2E+2"), ("-1.0e1", "-10")] {
+        assert_eq(canonical(x), s)
+    }
+}

@@ -1,0 +1,596 @@
+// JSON text to a tape: one pass over the bytes that checks them and notes
+// where each value starts, without building the values. A filter then makes
+// only the values it touches, and one it does not touch is written by
+// copying its text.
+//
+// A value is one word: its kind in the low 4 bits, marks in the next 4, and
+// the offset of its first byte above. An array or an object is followed by a
+// word that says where on the tape it ends (the low 36 bits) and how many
+// items or members it has, then by those, then by a `closed` word with the
+// offset of its bracket. A member is its key's word and its value's.
+
+pub fn null() -> Int { 0 }
+
+pub fn no() -> Int { 1 }
+
+pub fn yes() -> Int { 2 }
+
+// a whole number of at most 17 digits, not `-0`
+pub fn whole() -> Int { 3 }
+
+// a number whose text is written as it is
+pub fn plain() -> Int { 4 }
+
+// any other number
+pub fn odd() -> Int { 5 }
+
+pub fn text() -> Int { 6 }
+
+pub fn array() -> Int { 7 }
+
+pub fn object() -> Int { 8 }
+
+pub fn closed() -> Int { 9 }
+
+// On a string: it has an escape or a byte that is written another way (`\n`
+// and the other short escapes are not). On an
+// array or object: its text is not its compact form.
+pub fn rough() -> Int { 16 }
+
+// On an object: a key is there twice.
+pub fn twice() -> Int { 32 }
+
+// How many bytes past its end a reader may look at.
+pub fn slack() -> Int { 64 }
+
+fn ones() -> Int { 0x0101010101010101 }
+
+fn tops() -> Int { 0x0101010101010101 << 7 }
+
+// The number of the first byte of the 8 marked in `z`, by its top bit.
+pub fn first(z: Int) -> Int {
+    let below = (z & (0 -% z)) -% 1
+    ((below & ones()) *% ones()).shift_right_unsigned(56) - 1
+}
+
+// Marks a quote, a backslash, a control character, DEL and what is not
+// ASCII; right up to the first mark.
+pub fn ends(w: Int) -> Int {
+    let q = w ^ 0x2222222222222222
+    let s = w ^ 0x5c5c5c5c5c5c5c5c
+    (((q -% ones()) & ~q) | ((s -% ones()) & ~s) | (w -% 0x2020202020202020) | w | (w +% ones())) & tops()
+}
+
+// Where the digits from `i` on stop.
+pub fn digits(b: Bytes, i: Int) -> Int {
+    let mut i = i
+    while true {
+        let t = b.i64_le(i) ^ 0x3030303030303030
+        let z = (t | (t +% 0x7676767676767676)) & tops()
+        if z != 0 { return i + first(z) }
+        i = i + 8
+    }
+    i
+}
+
+// Where the white space from `i` on stops.
+fn blank(b: Bytes, i: Int) -> Int {
+    let mut i = i
+    while true {
+        let c = b[i]
+        if c > 32 { return i }
+        if c == 32 {
+            let x = b.i64_le(i) ^ 0x2020202020202020
+            if x == 0 { i = i + 8 } else {
+                // the first byte that is not a space
+                let low = (x & (0 -% x)) -% 1
+                i = i + ((low & (ones() << 7)) *% 1 |> spaces)
+            }
+        } else if c == 10 || c == 13 || c == 9 { i = i + 1 } else { return i }
+    }
+    i
+}
+
+// How many whole bytes are below the lowest bit, given the top bits below it.
+fn spaces(z: Int) -> Int {
+    (z.shift_right_unsigned(7) *% ones()).shift_right_unsigned(56)
+}
+
+pub struct Read {
+    // where each whole value starts on the tape
+    pub roots: List[Int],
+    pub tape: List[Int],
+    // the offset after the last whole value
+    pub done: Int,
+    // what is wrong and where, "" when nothing is; "more" when the text ends
+    // inside a value
+    pub wrong: Str,
+    pub at: Int,
+}
+
+struct Open {
+    // where it is on the tape
+    at: Int,
+    items: Int,
+    // two bits for each key so far
+    marks: Int,
+    // what `marks` was made of, once there are many
+    hashes: List[Int],
+}
+
+// Reads the values in `b` from `from` to `end`. `b` has `slack` zeros after
+// `end`. When `last` is false more text follows, so a value that touches the
+// end is not whole. `most` is how many levels may be open.
+pub fn read(b: Bytes, from: Int, end: Int, last: Bool, most: Int) -> Read {
+    let mut r = Read { roots: [], tape: [], done: from, wrong: "", at: from }
+    r.tape.push(0)
+    let mut open: List[Open] = []
+    let mut i = from
+    // 0: a value. 1: a value or `]`. 2: a key. 3: a key or `}`. 4: `,` or the
+    // end of what is open
+    let mut want = 0
+    // whether the collection the reader is in is an object
+    let mut keyed = false
+    while true {
+        let gap = i
+        i = blank(b, i)
+        if i > gap && !open.is_empty() { open[open.len() - 1].marks = open[open.len() - 1].marks | 1 }
+        if i >= end {
+            if open.is_empty() && want == 0 {
+                r.done = i
+                return r
+            }
+            return stop(r, "more", i)
+        }
+        let c = b[i]
+        if want == 4 {
+            let top = open.len() - 1
+            if c == 44 {
+                i = i + 1
+                want = if keyed { 2 } else { 0 }
+                continue
+            }
+            if c != (if keyed { 125 } else { 93 }) {
+                return stop(r, if keyed { "expected `,` or `\}` in an object" } else { "expected `,` or `]` in an array" }, i)
+            }
+        }
+        if want == 4 || (want == 3 && c == 125) || (want == 1 && c == 93) {
+            // the end of an array or object
+            let top = open.len() - 1
+            let at = open[top].at
+            let items = open[top].items
+            let mut marks = 0
+            if open[top].marks & 1 != 0 { marks = marks | rough() }
+            if items > few() && keyed && again(open[top].hashes) { marks = marks | rough() | twice() }
+            r.tape.push(closed() | (i << 8))
+            r.tape[at] = r.tape[at] | marks
+            r.tape[at + 1] = r.tape.len() | (items.min(0x7ffffff) << 36)
+            let up = marks | (r.tape[at] & rough())
+            open.truncate(top)
+            i = i + 1
+            if top == 0 {
+                r.roots.push(at)
+                r.done = i
+                want = 0
+                keyed = false
+            } else {
+                if up != 0 { open[top - 1].marks = open[top - 1].marks | 1 }
+                keyed = r.tape[open[top - 1].at] & 15 == object()
+                want = 4
+            }
+            continue
+        }
+        if want >= 2 {
+            if c != 34 { return stop(r, "expected a key in quotes", i) }
+            let mut hash = 0
+            let mut how = 0
+            let q = quoted(b, i + 1, end, mut hash, mut how)
+            if q < 0 {
+                return stop(r, if q == -2 { "more" } else { why(b, 0 - q - 8) }, i)
+            }
+            let mut j = q
+            if b[j] != 58 {
+                j = blank(b, j)
+                how = how | 256
+                if j >= end { return stop(r, "more", i) }
+                if b[j] != 58 { return stop(r, "expected `:` after a key", j) }
+            }
+            let top = open.len() - 1
+            let n = open[top].items
+            r.tape.push(text() | (how & 16) | (i << 8))
+            // a bit that is always there says "rough"
+            let mark = (2 << (hash.shift_right_unsigned(58) % 63)) | (2 << ((hash >> 50) & 255) % 63)
+            let old = open[top].marks
+            open[top].marks = old | mark | (if how != 0 { 1 } else { 0 })
+            open[top].items = n + 1
+            if n >= few() {
+                if n == few() { open[top].hashes = earlier(b, r.tape, open[top].at) }
+                open[top].hashes.push(hash)
+            } else if old & mark == mark && known(b, r.tape, open[top].at, i) {
+                let at = open[top].at
+                r.tape[at] = r.tape[at] | rough() | twice()
+            }
+            i = j + 1
+            want = 0
+            continue
+        }
+        // a value
+        if !keyed && !open.is_empty() {
+            let top = open.len() - 1
+            open[top].items = open[top].items + 1
+        }
+        let mut word = i << 8
+        let mut dirty = false
+        if c == 34 {
+            let mut hash = 0
+            let mut how = 0
+            let q = quoted(b, i + 1, end, mut hash, mut how)
+            if q < 0 {
+                return stop(r, if q == -2 { "more" } else { why(b, 0 - q - 8) }, i)
+            }
+            word = word | text() | how
+            dirty = how != 0
+            i = q
+        } else if c == 123 || c == 91 {
+            if open.len() >= most { return stop(r, "nested too deep", i) }
+            let at = r.tape.len()
+            keyed = c == 123
+            r.tape.push(word | (if keyed { object() } else { array() }))
+            r.tape.push(0)
+            open.push(Open { at, items: 0, marks: 0, hashes: [] })
+            want = if keyed { 3 } else { 1 }
+            i = i + 1
+            continue
+        } else if c == 45 || (c >= 48 && c <= 57) {
+            let mut kind = 0
+            let mut q = number(b, i, mut kind)
+            if q < 0 || over(b[q]) { q = loose(b, i, end, mut kind) }
+            if q < 0 {
+                return stop(r, if 0 - q >= end && !last { "more" } else { "not a number" }, i)
+            }
+            if q >= end && !last { return stop(r, "more", i) }
+            if q > end { return stop(r, "not a number", i) }
+            word = word | kind
+            dirty = kind == odd()
+            i = q
+        } else {
+            let w = b.i64_le(i)
+            let four = w & 0xffffffff
+            let mut n = 4
+            if four == 0x65757274 { word = word | yes() } else if four == 0x6c6c756e { word = word | null() } else if w & 0xffffffffff == 0x65736c6166 {
+                word = word | no()
+                n = 5
+            } else {
+                let mut kind = 0
+                let q = loose(b, i, end, mut kind)
+                if !last && 0 - q >= end { return stop(r, "more", i) }
+                if q < 0 { return stop(r, "expected a value", i) }
+                word = word | odd()
+                dirty = true
+                n = q - i
+            }
+            i = i + n
+            if i >= end && !last { return stop(r, "more", i) }
+            if over(b[i]) { return stop(r, "expected a value", i - n) }
+        }
+        if open.is_empty() {
+            r.roots.push(r.tape.len())
+            r.tape.push(word)
+            r.done = i
+        } else {
+            r.tape.push(word)
+            if dirty { open[open.len() - 1].marks = open[open.len() - 1].marks | 1 }
+            want = 4
+        }
+    }
+    r
+}
+
+// Whether a number or a word goes on with `c`.
+fn over(c: Int) -> Bool { c > 32 && c != 44 && c != 34 && c != 58 && c | 32 != 123 && c | 32 != 125 }
+
+// Where the text starts, after the mark some editors put first.
+pub fn mark(b: Bytes) -> Int {
+    if b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+}
+
+// The end of the number or word at `i`.
+pub fn token(b: Bytes, i: Int) -> Int {
+    let mut k = i
+    while over(b[k]) { k = k + 1 }
+    k
+}
+
+// The end of a number that JSON does not have but jq reads: `+1`, `01`,
+// `.5`, `5.`, `nan`, `Infinity`. Minus where it ends when it is none.
+fn loose(b: Bytes, i: Int, end: Int, mut kind: Int) -> Int {
+    let q = token(b, i)
+    if !numeric(b.slice(i, q).to_str()) { return 0 - q }
+    kind = odd()
+    q
+}
+
+pub fn numeric(s: Str) -> Bool {
+    let t = if s.starts_with("-") || s.starts_with("+") { s.slice(1, s.len()) } else { s }.to_lower()
+    if t == "nan" || t == "snan" || t == "inf" || t == "infinity" { return true }
+    let b = padded(t)
+    let mut i = digits(b, 0)
+    let mut n = i
+    if b[i] == 46 {
+        let from = i + 1
+        i = digits(b, from)
+        n = n + i - from
+    }
+    if n == 0 { return false }
+    if b[i] == 101 {
+        i = i + (if b[i + 1] == 43 || b[i + 1] == 45 { 2 } else { 1 })
+        let from = i
+        i = digits(b, from)
+        if i == from { return false }
+    }
+    i == t.len()
+}
+
+fn stop(r: Read, wrong: Str, at: Int) -> Read { { r with wrong, at } }
+
+// Up to this many members a key is compared with those before it.
+fn few() -> Int { 24 }
+
+// Where the tape goes on after the value at `i`.
+pub fn next(t: List[Int], i: Int) -> Int {
+    let k = t[i] & 15
+    if k == 7 || k == 8 { t[i + 1] & 0xfffffffff } else { i + 1 }
+}
+
+// The end of the number at `i`, or minus where it goes wrong.
+fn number(b: Bytes, i: Int, mut kind: Int) -> Int {
+    let mut k = i
+    if b[k] == 45 { k = k + 1 }
+    let c = b[k]
+    let from = k
+    if c == 48 { k = k + 1 } else {
+        k = digits(b, k)
+        if k == from { return 0 - k }
+    }
+    let d = b[k]
+    if d != 46 && d | 32 != 101 {
+        if d >= 48 && d <= 57 { return 0 - k }
+        kind = if k - from > 17 { plain() } else if c == 48 && from > i { plain() } else { whole() }
+        return k
+    }
+    kind = plain()
+    if d == 46 {
+        k = digits(b, k + 1)
+        if k == from + 2 && b[k - 1] == 46 { return 0 - k }
+        if b[k - 1] == 46 { return 0 - k }
+        // 0.0000001 and less are written with an exponent
+        if c == 48 && k - from > 8 && b.i64_le(from) == 0x3030303030302e30 { kind = odd() }
+    }
+    if b[k] | 32 == 101 {
+        kind = odd()
+        k = k + 1
+        if b[k] == 43 || b[k] == 45 { k = k + 1 }
+        let e = digits(b, k)
+        if e == k { return 0 - k }
+        k = e
+    }
+    k
+}
+
+// The offset after the quote that ends the string whose text starts at `i`:
+// -2 when the text stops first, less than -7 when something is wrong at
+// minus that less 8. `how` gets `rough` when it is.
+fn quoted(b: Bytes, i: Int, end: Int, mut hash: Int, mut how: Int) -> Int {
+    let mut i = i
+    let mut h = 0
+    while true {
+        let w = b.i64_le(i)
+        let z = ends(w)
+        if z == 0 {
+            h = (h ^ w) *% 0x2545f4914f6cdd1d
+            h = h ^ h.shift_right_unsigned(32)
+            i = i + 8
+            if i >= end { return -2 }
+        } else {
+            let n = first(z)
+            i = i + n
+            if i >= end { return -2 }
+            let c = b[i]
+            h = (h ^ (w & ((1 << (n * 8)) - 1))) *% 0x2545f4914f6cdd1d + n
+            h = h ^ h.shift_right_unsigned(32)
+            if c == 34 {
+                hash = h *% 0x2545f4914f6cdd1d
+                return i + 1
+            }
+            h = h + c
+            if c == 92 {
+                let e = b[i + 1]
+                if i + 1 >= end { return -2 }
+                if e == 117 || e == 47 { how = rough() }
+                if e == 117 {
+                    if i + 6 > end { return -2 }
+                    for k in 2..<6 {
+                        if nibble(b[i + k]) < 0 { return 0 - i - 8 }
+                    }
+                    // half a pair is wrong when it is the first
+                    if nibble(b[i + 2]) == 13 && nibble(b[i + 3]) & 12 == 8 {
+                        if i + 12 > end {
+                            return if i + 7 > end || b[i + 6] == 92 && (i + 8 > end || b[i + 7] == 117) { -2 } else { 0 - i - 8 }
+                        }
+                        if b[i + 6] != 92 || b[i + 7] != 117 || nibble(b[i + 8]) != 13 || nibble(b[i + 9]) < 12 { return 0 - i - 8 }
+                    }
+                    h = h +% b.i64_le(i)
+                    i = i + 6
+                } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                    h = h + e
+                    i = i + 2
+                } else { return 0 - i - 8 }
+            } else if c >= 128 {
+                let n = character(b, i)
+                if n == 0 {
+                    if i + 4 >= end { return -2 }
+                    how = rough()
+                    i = i + 1
+                } else {
+                    h = h +% b.i64_le(i) & ((1 << (n * 8)) - 1)
+                    i = i + n
+                }
+            } else if c == 127 {
+                how = rough()
+                i = i + 1
+            } else { return 0 - i - 8 }
+        }
+    }
+    i
+}
+
+fn why(b: Bytes, i: Int) -> Str {
+    if b[i] == 92 { "an escape JSON does not have" } else { "a control character in a string" }
+}
+
+pub fn nibble(c: Int) -> Int {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 }
+}
+
+// How many bytes the UTF-8 character at `i` has, 0 when there is none.
+pub fn character(b: Bytes, i: Int) -> Int {
+    let w = b.i64_le(i)
+    let c = w & 255
+    if c < 128 { return 1 }
+    if c < 0xc2 { return 0 }
+    if c < 0xe0 {
+        return if w & 0xc000 == 0x8000 { 2 } else { 0 }
+    }
+    let d = (w >> 8) & 255
+    if c < 0xf0 {
+        if w & 0xc0c000 != 0x808000 || (c == 0xe0 && d < 0xa0) || (c == 0xed && d > 0x9f) { return 0 }
+        return 3
+    }
+    if c > 0xf4 || w & 0xc0c0c000 != 0x80808000 || (c == 0xf0 && d < 0x90) || (c == 0xf4 && d > 0x8f) { return 0 }
+    4
+}
+
+// Whether the key whose quote is at `i`, the last on the tape, is one of
+// those before it in the object at `at`.
+fn known(b: Bytes, t: List[Int], at: Int, i: Int) -> Bool {
+    let key = string(b, i)
+    let mut k = at + 2
+    let end = t.len() - 1
+    while k < end {
+        if string(b, t[k] >> 8) == key { return true }
+        k = next(t, k + 1)
+    }
+    false
+}
+
+// The hashes of the keys of the object at `at` but the last.
+fn earlier(b: Bytes, t: List[Int], at: Int) -> List[Int] {
+    let mut hs: List[Int] = []
+    let mut k = at + 2
+    let end = t.len() - 1
+    while k < end {
+        let mut hash = 0
+        let mut how = 0
+        quoted(b, (t[k] >> 8) + 1, b.len(), mut hash, mut how)
+        hs.push(hash)
+        k = next(t, k + 1)
+    }
+    hs
+}
+
+// Whether one of them is there twice. Keys that only have the same hash
+// count as well: the object is then read the slower way, no more.
+fn again(hashes: List[Int]) -> Bool {
+    let s = hashes.sort()
+    for k in 1..<s.len() {
+        if s[k] == s[k - 1] { return true }
+    }
+    false
+}
+
+// The text of the string whose quote is at `i`, one that was read before.
+pub fn string(b: Bytes, i: Int) -> Str {
+    let mut j = i + 1
+    while true {
+        let z = ends(b.i64_le(j))
+        if z == 0 { j = j + 8 } else {
+            j = j + first(z)
+            let c = b[j]
+            if c == 34 { return b.slice(i + 1, j).to_str() }
+            if c < 128 { return unescaped(b, i + 1) }
+            let n = character(b, j)
+            if n == 0 { return unescaped(b, i + 1) }
+            j = j + n
+        }
+    }
+    ""
+}
+
+fn hex4(b: Bytes, i: Int) -> Int {
+    let mut n = 0
+    for k in 0..<4 { n = n * 16 + nibble(b[i + k]) }
+    n
+}
+
+fn unescaped(b: Bytes, i: Int) -> Str {
+    let mut o = bytes([])
+    let mut i = i
+    while b[i] != 34 {
+        let c = b[i]
+        if c == 92 {
+            let e = b[i + 1]
+            i = i + 2
+            if e == 117 {
+                let mut n = hex4(b, i)
+                i = i + 4
+                if n >= 0xd800 && n < 0xdc00 && b[i] == 92 && b[i + 1] == 117 {
+                    let m = hex4(b, i + 2)
+                    if m >= 0xdc00 && m < 0xe000 {
+                        n = 0x10000 + ((n - 0xd800) << 10) + m - 0xdc00
+                        i = i + 6
+                    }
+                }
+                // half a pair becomes U+FFFD
+                o.push_all(n.to_char().to_bytes())
+            } else {
+                o.push(if e == 110 { 10 } else if e == 116 { 9 } else if e == 114 { 13 } else if e == 98 { 8 } else if e == 102 { 12 } else { e })
+            }
+        } else if c < 128 {
+            o.push(c)
+            i = i + 1
+        } else {
+            let n = character(b, i)
+            if n == 0 {
+                o.push_all("\u{fffd}".to_bytes())
+                i = i + 1
+            } else {
+                o.push_all(b.slice(i, i + n))
+                i = i + n
+            }
+        }
+    }
+    o.to_str()
+}
+
+// `text` followed by what a reader may look at.
+pub fn padded(text: Str) -> Bytes {
+    let mut b = text.to_bytes()
+    b.push_all(bytes_of(0, slack()))
+    b
+}
+
+test "the tape" {
+    let t = `{"a":[1,2.5,"x"],"b":{"c":null,"a":true} } [] 7`
+    let r = read(padded(t), 0, t.len(), true, 100)
+    assert_eq(r.wrong, "")
+    assert_eq(r.roots.len(), 3)
+    assert_eq(next(r.tape, r.roots[0]), r.roots[1])
+    assert(r.tape[r.roots[0]] & rough() != 0)
+    let b = padded(t)
+    for (bad, want) in [("[1,", "more"), ("[1,]", "expected a value"), ("\{\"a\" 1\}", "expected `:` after a key"), ("0x", "not a number"), ("[1 2]", "expected `,` or `]` in an array"), ("\"a", "more"), ("tru", "expected a value")] {
+        assert_eq(read(padded(bad), 0, bad.len(), true, 100).wrong, want)
+    }
+    let d = "\{\"a\":1,\"b\":[1],\"a\":2\}"
+    let q = read(padded(d), 0, d.len(), true, 100)
+    assert(q.tape[1] & twice() != 0)
+}

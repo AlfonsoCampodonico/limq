@@ -1,0 +1,345 @@
+// Values to JSON text.
+use tape
+use value
+
+pub struct Out {
+    b: Bytes,
+    n: Int,
+    // where the text goes when `b` is full; it grows when there is nowhere
+    to: Option[Stdout],
+    // spaces a level, 0 for a compact text, -1 for tabs
+    pub indent: Int,
+    pub sorted: Bool,
+    pub ascii: Bool,
+}
+
+pub fn out(to: Option[Stdout]) -> Out {
+    Out { b: bytes_of(0, if to.is_some() { 131072 } else { 128 }), n: 0, to, indent: 0, sorted: false, ascii: false }
+}
+
+// Room for `k` bytes and 8 more.
+fn room(mut self: Out, k: Int) {
+    if self.n + k + 8 <= self.b.len() { return }
+    if self.to.is_some() { self.flush() }
+    if self.n + k + 8 > self.b.len() {
+        self.b.push_all(bytes_of(0, (self.b.len() + k + 8).max(self.b.len() * 2) - self.b.len()))
+    }
+}
+
+pub fn flush(mut self: Out) {
+    if let Some(to) = self.to {
+        if self.n > 0 { to.write(self.b.slice(0, self.n).to_str()) }
+        self.n = 0
+    }
+}
+
+// What was written, for an Out that goes nowhere.
+pub fn text(self: Out) -> Str { self.b.slice(0, self.n).to_str() }
+
+pub fn len(self: Out) -> Int { self.n }
+
+pub fn byte(mut self: Out, c: Int) {
+    self.room(1)
+    self.b[self.n] = c
+    self.n = self.n + 1
+}
+
+// The bytes of `src` from `lo` to `hi`.
+pub fn span(mut self: Out, src: Bytes, lo: Int, hi: Int) {
+    let k = hi - lo
+    if k > 65536 && self.to.is_some() {
+        self.flush()
+        if let Some(to) = self.to { to.write(src.slice(lo, hi).to_str()) }
+        return
+    }
+    self.room(k)
+    let mut i = 0
+    let n = self.n
+    while i + 32 <= k {
+        let v: Simd[UInt8, 32] = simd(src, lo + i)
+        self.b.put_simd(n + i, v)
+        i = i + 32
+    }
+    while i + 8 <= k {
+        self.b.put_i64_le(n + i, src.i64_le(lo + i))
+        i = i + 8
+    }
+    while i < k {
+        self.b[n + i] = src[lo + i]
+        i = i + 1
+    }
+    self.n = n + k
+}
+
+pub fn put(mut self: Out, s: Str) { self.span(s.to_bytes(), 0, s.len()) }
+
+pub fn int(mut self: Out, n: Int) {
+    self.room(20)
+    let mut m = n
+    if n < 0 {
+        self.b[self.n] = 45
+        self.n = self.n + 1
+        m = 0 - n
+    }
+    let mut size = 1
+    let mut top = 10
+    while size < 18 && m >= top {
+        top = top * 10
+        size = size + 1
+    }
+    let mut at = self.n + size - 1
+    while true {
+        self.b[at] = 48 + m % 10
+        m = m / 10
+        if m == 0 { break }
+        at = at - 1
+    }
+    self.n = self.n + size
+}
+
+fn hex(n: Int) -> Int {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn unit(mut self: Out, n: Int) {
+    self.put("\\u")
+    for k in [12, 8, 4, 0] { self.byte(hex((n >> k) & 15)) }
+}
+
+pub fn quoted(mut self: Out, s: Str) {
+    let src = s.to_bytes()
+    let end = src.len()
+    self.byte(34)
+    let mut i = 0
+    let mut from = 0
+    while i < end {
+        if i + 8 <= end {
+            let z = tape.ends(src.i64_le(i))
+            if z == 0 {
+                i = i + 8
+                continue
+            }
+            i = i + tape.first(z)
+        }
+        let c = src[i]
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            i = i + 1
+            continue
+        }
+        let mut n = 1
+        if c >= 128 {
+            n = if i + 8 <= end { tape.character(src, i) } else { tape.character(tape.padded(src.slice(i, end).to_str()), 0) }
+            if n > 0 && !self.ascii {
+                i = i + n
+                continue
+            }
+        }
+        self.span(src, from, i)
+        if c >= 128 {
+            if n == 0 {
+                self.put("\u{fffd}")
+                n = 1
+            } else {
+                let mut p = if n == 2 { c & 31 } else if n == 3 { c & 15 } else { c & 7 }
+                for k in 1..<n { p = p << 6 | src[i + k] & 63 }
+                if p > 0xffff {
+                    self.unit(0xd800 + ((p - 0x10000) >> 10))
+                    self.unit(0xdc00 + ((p - 0x10000) & 1023))
+                } else { self.unit(p) }
+            }
+        } else if c == 34 { self.put("\\\"") } else if c == 92 { self.put("\\\\") } else if c == 10 { self.put("\\n") } else if c == 9 { self.put("\\t") } else if c == 13 { self.put("\\r") } else if c == 8 { self.put("\\b") } else if c == 12 { self.put("\\f") } else { self.unit(c) }
+        i = i + n
+        from = i
+    }
+    self.span(src, from, end)
+    self.byte(34)
+}
+
+fn line(mut self: Out, depth: Int) {
+    let tabs = self.indent < 0
+    let n = if tabs { depth } else { depth * self.indent }
+    self.room(n + 9)
+    self.b[self.n] = 10
+    let fill = if tabs { 0x0909090909090909 } else { 0x2020202020202020 }
+    let mut i = 0
+    while i < n {
+        self.b.put_i64_le(self.n + 1 + i, fill)
+        i = i + 8
+    }
+    self.n = self.n + 1 + n
+}
+
+pub fn value(mut self: Out, v: value.V, depth: Int) {
+    match v {
+        Null => self.put("null"),
+        Bool(b) => self.put(if b { "true" } else { "false" }),
+        Int(n) => self.int(n),
+        Num(x) => self.put(value.show(x)),
+        Lit(s) => self.put(s),
+        Str(s) => self.quoted(s),
+        Arr(xs) => {
+            if xs.is_empty() {
+                self.put("[]")
+                return
+            }
+            self.byte(91)
+            for i in 0..<xs.len() {
+                if i > 0 { self.byte(44) }
+                if self.indent != 0 { self.line(depth + 1) }
+                self.value(xs[i], depth + 1)
+            }
+            if self.indent != 0 { self.line(depth) }
+            self.byte(93)
+        },
+        Obj(fs) => self.object(if self.sorted { fs.sort_by(|f| f.k) } else { fs }, depth),
+        Big(_) => {
+            let fs = value.members(v)
+            self.object(if self.sorted { fs.sort_by(|f| f.k) } else { fs }, depth)
+        },
+        Raw(d, i) => {
+            if self.sorted || self.ascii { self.value(value.made(v), depth) } else if self.indent == 0 { self.raw(d, i) } else {
+                let _ = self.pretty(d, i, depth)
+            }
+        },
+    }
+}
+
+fn object(mut self: Out, fs: List[value.F], depth: Int) {
+    if fs.is_empty() {
+        self.put("\{\}")
+        return
+    }
+    self.byte(123)
+    for i in 0..<fs.len() {
+        if i > 0 { self.byte(44) }
+        if self.indent != 0 { self.line(depth + 1) }
+        self.quoted(fs[i].k)
+        self.byte(58)
+        if self.indent != 0 { self.byte(32) }
+        self.value(fs[i].v, depth + 1)
+    }
+    if self.indent != 0 { self.line(depth) }
+    self.byte(125)
+}
+
+// The value at `i` of the tape, compact.
+fn raw(mut self: Out, d: List[value.Doc], i: Int) {
+    let w = d[0].t[i]
+    let kind = w & 15
+    if kind != tape.array() && kind != tape.object() {
+        self.scalar(d, w)
+        return
+    }
+    let last = d[0].t[i + 1] & 0xfffffffff - 1
+    if w & tape.rough() == 0 {
+        self.span(d[0].b, w >> 8, (d[0].t[last] >> 8) + 1)
+        return
+    }
+    if w & tape.twice() != 0 {
+        self.value(value.made(value.Raw(d, i)), 0)
+        return
+    }
+    let keyed = kind == tape.object()
+    self.byte(if keyed { 123 } else { 91 })
+    let mut k = i + 2
+    while k < last {
+        if k > i + 2 { self.byte(44) }
+        if keyed {
+            self.scalar(d, d[0].t[k])
+            self.byte(58)
+            k = k + 1
+        }
+        self.raw(d, k)
+        k = tape.next(d[0].t, k)
+    }
+    self.byte(if keyed { 125 } else { 93 })
+}
+
+// The value at `i` of the tape on lines of its own. Gives where the next is.
+fn pretty(mut self: Out, d: List[value.Doc], i: Int, depth: Int) -> Int {
+    let w = d[0].t[i]
+    let kind = w & 15
+    if kind != tape.array() && kind != tape.object() {
+        self.scalar(d, w)
+        return i + 1
+    }
+    let link = d[0].t[i + 1]
+    let last = link & 0xfffffffff - 1
+    let keyed = kind == tape.object()
+    if w & tape.twice() != 0 {
+        self.value(value.made(value.Raw(d, i)), depth)
+        return last + 1
+    }
+    if link >> 36 == 0 {
+        self.put(if keyed { "\{\}" } else { "[]" })
+        return last + 1
+    }
+    self.byte(if keyed { 123 } else { 91 })
+    let mut k = i + 2
+    while k < last {
+        if k > i + 2 { self.byte(44) }
+        self.line(depth + 1)
+        if keyed {
+            self.scalar(d, d[0].t[k])
+            self.byte(58)
+            self.byte(32)
+            k = k + 1
+        }
+        k = self.pretty(d, k, depth + 1)
+    }
+    self.line(depth)
+    self.byte(if keyed { 125 } else { 93 })
+    last + 1
+}
+
+fn scalar(mut self: Out, d: List[value.Doc], w: Int) {
+    let k = w & 15
+    let from = w >> 8
+    if k == tape.text() {
+        if w & tape.rough() != 0 {
+            self.quoted(tape.string(d[0].b, from))
+            return
+        }
+        // copied as it is looked through for the quote
+        self.room(32)
+        self.b[self.n] = 34
+        self.n = self.n + 1
+        let mut i = from + 1
+        while true {
+            let x = d[0].b.i64_le(i)
+            self.b.put_i64_le(self.n, x)
+            let z = tape.ends(x)
+            let n = if z == 0 { 8 } else { tape.first(z) }
+            i = i + n
+            self.n = self.n + n
+            if z != 0 {
+                let c = d[0].b[i]
+                self.b[self.n] = c
+                self.n = self.n + 1
+                i = i + 1
+                if c == 34 { return }
+                if c == 92 {
+                    self.b[self.n] = d[0].b[i]
+                    self.n = self.n + 1
+                    i = i + 1
+                }
+            }
+            if self.n + 24 > self.b.len() { self.room(64) }
+        }
+    }
+    if k == tape.whole() || k == tape.plain() {
+        self.span(d[0].b, from, value.number_end(d[0].b, from))
+        return
+    }
+    if k == tape.odd() {
+        self.put(value.brief(value.odd(d[0].b, from)))
+        return
+    }
+    self.put(if k == tape.yes() { "true" } else if k == tape.no() { "false" } else { "null" })
+}
+
+pub fn json_text(v: value.V) -> Str {
+    let mut o = out(None)
+    o.value(v, 0)
+    o.text()
+}

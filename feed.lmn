@@ -1,0 +1,397 @@
+// The values a filter gets, read from files or the input a piece at a time.
+use json
+use tape
+use value
+use wrong
+use yaml
+
+pub enum Form {
+    Json,
+    Yaml,
+    Lines,
+}
+
+pub struct Feed {
+    fs: Fs,
+    stdin: Stdin,
+    files: List[Str],
+    form: Form,
+    // the file being read (none: the input), and how far
+    pub name: Option[Str],
+    at: Int,
+    // there is nothing more to read of it
+    over: Bool,
+    // text that is not a whole value yet
+    rest: Bytes,
+    // the values at hand, and the next of them
+    doc: List[value.Doc],
+    roots: List[Int],
+    made: List[value.V],
+    // the text of each of them, when it is YAML and `keep` asks for it
+    texts: List[Str],
+    pub keep: Bool,
+    i: Int,
+    // what is wrong after them
+    wrong: Str,
+    pub failed: Int,
+    // give the leaves of each value with their paths instead
+    pub stream: Bool,
+    // count lines, and those of the pieces before
+    pub count: Bool,
+    before: Int,
+    lines: Int,
+    // the input is one text
+    pub whole: Bool,
+    // values after the one whose leaves are at hand
+    later: List[Int],
+}
+
+pub enum Step {
+    One(value.V),
+    Bad(Str),
+    Done,
+}
+
+pub fn feed(fs: Fs, stdin: Stdin, files: List[Str], form: Form) -> Feed {
+    Feed { fs, stdin, files: files.reverse(), form, name: None, at: 0, over: !files.is_empty(), rest: bytes([]), doc: [], roots: [], made: [], texts: [], keep: false, i: 0, wrong: "", failed: 0, stream: false, count: false, before: 0, lines: 0, whole: false, later: [] }
+}
+
+pub fn next(mut self: Feed) -> Step {
+    while true {
+        if self.i < self.roots.len() {
+            self.i = self.i + 1
+            let v = value.at(self.doc, self.roots[self.i - 1])
+            if !self.stream { return One(v) }
+            self.later = self.roots.skip(self.i)
+            self.roots = []
+            self.made = []
+            self.i = 0
+            leaves(v, [], mut self.made)
+            continue
+        }
+        if self.i < self.made.len() {
+            self.i = self.i + 1
+            return One(self.made[self.i - 1])
+        }
+        if !self.later.is_empty() {
+            self.roots = self.later
+            self.later = []
+            self.i = 0
+            continue
+        }
+        if self.wrong != "" {
+            let w = self.wrong
+            self.wrong = ""
+            self.over = true
+            self.rest = bytes([])
+            return Bad(w)
+        }
+        if self.over && !self.turn() { return Done }
+        if self.wrong == "" { self.fill() }
+    }
+    Done
+}
+
+// Goes on to the next file.
+fn turn(mut self: Feed) -> Bool {
+    let Some(f) = self.files.pop() else { return false }
+    self.name = Some(f)
+    self.at = 0
+    self.before = 0
+    self.over = false
+    self.rest = bytes([])
+    true
+}
+
+fn piece() -> Int { 1048576 }
+
+fn read(mut self: Feed, n: Int) -> Bytes {
+    let got = match self.name {
+        None => self.stdin.read(n),
+        Some(f) => match self.fs.read_at(f, self.at, n.min(67108864)) {
+            Ok(b) => b,
+            Err(e) => {
+                self.wrong = "Could not open {f}: {e.message()}"
+                self.failed = self.failed + 1
+                bytes([])
+            },
+        },
+    }
+    self.at = self.at + got.len()
+    if got.len() < n.min(67108864) { self.over = true }
+    got
+}
+
+// The whole of the file or the input.
+fn all(mut self: Feed) -> Str {
+    self.over = true
+    match self.name {
+        None => self.stdin.read_all(),
+        Some(f) => match self.fs.read(f) {
+            Ok(s) => s,
+            Err(e) => {
+                self.wrong = "Could not open {f}: {e.message()}"
+                self.failed = self.failed + 1
+                ""
+            },
+        },
+    }
+}
+
+fn fill(mut self: Feed) {
+    self.i = 0
+    self.roots = []
+    self.made = []
+    match self.form {
+        Yaml => { return self.documents() },
+        Lines => {
+            let s = self.all()
+            self.made = if self.whole {
+                if s == "" { [] } else { [value.Str(s)] }
+            } else { s.lines().map(|s| value.Str(s)) }
+            return
+        },
+        Json => {},
+    }
+    let mut size = piece()
+    let mut b = bytes([])
+    (b, self.rest) = (self.rest, b)
+    while true {
+        let got = if self.over { bytes([]) } else { self.read(size) }
+        if self.wrong != "" { return }
+        if b.is_empty() { b = got } else { b.push_all(got) }
+        let n = b.len()
+        b.push_all(bytes_of(0, tape.slack()))
+        let r = tape.read(b, if self.at == n { tape.mark(b) } else { 0 }, n, self.over, 10000)
+        if r.wrong != "" && (r.wrong != "more" || self.over) { self.wrong = self.why(b, n) ?? "{r.wrong} at {self.where(b, r.at, n)}" }
+        if !r.roots.is_empty() || self.over || self.wrong != "" {
+            if !self.over { self.rest = b.slice(r.done, n) }
+            if self.count {
+                self.before = self.before + self.lines
+                self.lines = breaks(b, if self.over { n } else { r.done })
+            }
+            self.roots = r.roots
+            self.doc = [value.Doc { b, t: r.tape }]
+            return
+        }
+        // one value longer than that
+        if self.at == n && self.name.is_some() {
+            // the size is not known to `read`, but it is to `all`
+            let s = self.all()
+            if self.wrong != "" { return }
+            b = s.to_bytes()
+            self.at = b.len()
+        } else { b.truncate(n) }
+        size = size * 4
+    }
+}
+
+// Reads YAML up to the last document that has all of its text.
+fn documents(mut self: Feed) {
+    self.texts = []
+    let mut size = piece()
+    let mut b = bytes([])
+    (b, self.rest) = (self.rest, b)
+    while true {
+        let got = if self.over { bytes([]) } else { self.read(size) }
+        if self.wrong != "" { return }
+        if b.is_empty() { b = got } else { b.push_all(got) }
+        let n = b.len()
+        let to = if self.over { n } else { last_start(b) }
+        if to > 0 {
+            if !self.over { self.rest = b.slice(to, n) }
+            self.parse(b.slice(0, to).to_str())
+            return
+        }
+        if self.over { return }
+        size = size * 4
+    }
+}
+
+// Does the line at `i` start a document?
+fn marks(b: Bytes, i: Int) -> Bool { i + 3 < b.len() && b[i] == 45 && b[i + 1] == 45 && b[i + 2] == 45 && (b[i + 3] == 10 || b[i + 3] == 32 || b[i + 3] == 13) }
+
+// Where the last document starts, or 0 when nothing comes before it.
+fn last_start(b: Bytes) -> Int {
+    let mut i = b.len() - 5
+    while i > 0 {
+        if b[i] == 10 && marks(b, i + 1) && !bare(b, i + 1) { return i + 1 }
+        i = i - 1
+    }
+    0
+}
+
+// Is there no more than comments, blank lines and directives in the lines
+// right above `to`, up to the start or another marker?
+fn bare(b: Bytes, to: Int) -> Bool {
+    let mut i = to - 1
+    while i > 0 {
+        let mut from = i
+        while from > 0 && b[from - 1] != 10 { from = from - 1 }
+        let mut k = from
+        while k < i && b[k] == 32 { k = k + 1 }
+        if b[from] == 37 { return true }
+        if k < i && b[k] != 35 && b[k] != 13 { return false }
+        i = from - 1
+    }
+    true
+}
+
+fn parse(mut self: Feed, s: Str) {
+    match yaml.parse_all(s) {
+        Ok(ns) => {
+            self.made = ns.map(from_yaml)
+            if self.keep {
+                self.texts = texts(s)
+                if self.texts.len() != self.made.len() { self.texts = [] }
+            }
+        },
+        Err(e) => {
+            // the documents before the wrong one are fine
+            let ts = texts(s)
+            let mut at = self.before
+            for t in ts {
+                match yaml.parse_all(t) {
+                    Ok(ns) => {
+                        for n in ns { self.made.push(from_yaml(n)) }
+                        if self.keep && ns.len() == 1 { self.texts.push(t) }
+                    },
+                    Err(_) => {
+                        self.wrong = "yaml: " + (match yaml.parse_all(bytes_of(10, at).to_str() + t) {
+                            Err(e) => e,
+                            Ok(_) => e,
+                        })
+                        break
+                    },
+                }
+                at = at + breaks(t.to_bytes(), t.len())
+            }
+            if self.wrong == "" { self.wrong = "yaml: {e}" }
+            if self.texts.len() != self.made.len() { self.texts = [] }
+        },
+    }
+    self.before = self.before + breaks(s.to_bytes(), s.len())
+}
+
+// The documents of `s`, each from its `---` on.
+fn texts(s: Str) -> List[Str] {
+    let b = s.to_bytes()
+    let mut out: List[Str] = []
+    let mut from = 0
+    let mut i = 0
+    while i + 4 < b.len() {
+        if b[i] == 10 && marks(b, i + 1) && !(from == 0 && bare(b, i + 1)) {
+            out.push(s.slice(from, i + 1))
+            from = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(from, s.len()))
+    out
+}
+
+// The text of the document at hand and its value.
+pub fn source(self: Feed) -> Option[(Str, value.V)] {
+    if self.i == 0 || self.texts.is_empty() || self.stream { None } else { Some((self.texts[self.i - 1], self.made[self.i - 1])) }
+}
+
+// What is wrong and where, in jq's words. A piece from the middle of the
+// input does not know its line.
+fn why(mut self: Feed, b: Bytes, n: Int) -> Option[Str] {
+    let mut text = b
+    let mut end = n
+    if self.at != n {
+        let Some(_) = self.name else { return None }
+        text = self.all().to_bytes()
+        end = text.len()
+        text.push_all(bytes_of(0, tape.slack()))
+    }
+    let s = wrong.message(text, end)
+    if s == "" { None } else { Some(s) }
+}
+
+// The line of the input the last value ended on, from 0.
+pub fn line(self: Feed) -> Int {
+    if self.doc.is_empty() || self.i == 0 || self.roots.is_empty() { return self.before }
+    let b = self.doc[0].b
+    let t = self.doc[0].t
+    let from = self.roots[self.i - 1]
+    let last = if self.i < self.roots.len() { self.roots[self.i] } else { t.len() }
+    let mut i = t[last - 1] >> 8
+    while i < b.len() && b[i] != 10 && b[i] != 0 { i = i + 1 }
+    self.before + breaks(b, i + 1)
+}
+
+fn breaks(b: Bytes, end: Int) -> Int {
+    let mut n = 0
+    for i in 0..<end.min(b.len()) {
+        if b[i] == 10 { n = n + 1 }
+    }
+    n
+}
+
+// The leaves of `v` with their paths, as `--stream` gives them.
+fn leaves(v: value.V, path: List[value.V], mut out: List[value.V]) {
+    let ks = if value.is_object(v) { value.members(v).map(|f| (value.Str(f.k), f.v)) } else {
+        let mut ks: List[(value.V, value.V)] = []
+        if let Some(xs) = value.list_of(v) {
+            for i in 0..<xs.len() { ks.push((value.Int(i), xs[i])) }
+        }
+        ks
+    }
+    if ks.is_empty() { out.push(value.Arr([value.Arr(path), v])) }
+    for i in 0..<ks.len() {
+        leaves(ks[i].1, path + [ks[i].0], mut out)
+        if i + 1 == ks.len() { out.push(value.Arr([value.Arr(path + [ks[i].0])])) }
+    }
+}
+
+// The line and column of byte `i` of the `n` in `b`.
+fn where(self: Feed, b: Bytes, i: Int, n: Int) -> Str {
+    let text = b.slice(0, i).to_str()
+    let line = text.split("\n").len()
+    let col = i - (text.last_index_of("\n") ?? -1)
+    let from = self.at - n
+    if from == 0 { "line {line}, column {col}" } else { "byte {from + i + 1}" }
+}
+
+pub fn from_yaml(n: yaml.Node) -> value.V {
+    match n {
+        Null => value.Null,
+        Bool(b) => value.Bool(b),
+        Int(i) => value.literal(i.to_str()),
+        Float(x) => value.number(x),
+        Str(s) => value.Str(s),
+        Seq(xs) => value.Arr(xs.map(from_yaml)),
+        Map(ps) => {
+            let mut fs: List[value.F] = []
+            for p in ps {
+                let k = match p.key {
+                    Str(s) => s,
+                    Int(i) => i.to_str(),
+                    Bool(b) => "{b}",
+                    Null => "null",
+                    Float(x) => value.show(x),
+                    k => json.stringify(yaml.to_json(k) ?? json.Null),
+                }
+                fs.push(value.F { k, v: from_yaml(p.value) })
+            }
+            value.object(fs)
+        },
+        Tagged(_, x) => from_yaml(x),
+    }
+}
+
+pub fn to_yaml(v: value.V) -> yaml.Node {
+    match v {
+        Null => yaml.Null,
+        Bool(b) => yaml.Bool(b),
+        Int(n) => yaml.Int(n),
+        Num(x) => yaml.Float(x),
+        Lit(s) => yaml.Float(value.read_float(s)),
+        Str(s) => yaml.Str(s),
+        Arr(xs) => yaml.Seq(xs.map(to_yaml)),
+        Obj(_) | Big(_) => yaml.Map(value.members(v).map(|f| yaml.Pair { key: yaml.Str(f.k), value: to_yaml(f.v) })),
+        Raw(..) => to_yaml(value.made(v)),
+    }
+}

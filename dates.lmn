@@ -1,0 +1,454 @@
+// Dates as jq has them: a list of the year, the month from 0, the day, the
+// hour, the minute, the second, the weekday from Sunday and the day of the
+// year from 0; and `strftime` and `strptime` as C has them, in English.
+use text
+use time
+
+pub struct Tm {
+    pub year: Int,
+    // from 0
+    pub month: Int,
+    pub day: Int,
+    pub hour: Int,
+    pub minute: Int,
+    pub second: Int,
+    pub weekday: Int,
+    pub yearday: Int,
+}
+
+fn div(a: Int, b: Int) -> Int {
+    if a >= 0 { a / b } else { 0 - (b - 1 - a) / b }
+}
+
+fn rem(a: Int, b: Int) -> Int { a - div(a, b) * b }
+
+fn leap(y: Int) -> Bool { rem(y, 4) == 0 && (rem(y, 100) != 0 || rem(y, 400) == 0) }
+
+// The day of the first of the month (from 0, any number), counted from 1970.
+fn first_day(year: Int, month: Int) -> Int {
+    let y = year + div(month, 12)
+    let m = rem(month, 12) + 1
+    let y = if m <= 2 { y - 1 } else { y }
+    let era = div(y, 400)
+    let of = y - era * 400
+    let day = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5
+    era * 146097 + of * 365 + of / 4 - of / 100 + day - 719468
+}
+
+// The date and time that many seconds after the start of 1970.
+pub fn from_seconds(s: Int) -> Tm {
+    let days = div(s, 86400)
+    let left = s - days * 86400
+    let z = days + 719468
+    let era = div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 2 } else { mp - 10 }
+    let year = yoe + era * 400 + (if month < 2 { 1 } else { 0 })
+    Tm { year, month, day: doy - (153 * mp + 2) / 5 + 1, hour: left / 3600, minute: left / 60 % 60, second: left % 60, weekday: rem(days + 4, 7), yearday: days - first_day(year, 0) }
+}
+
+// The seconds from the start of 1970, for fields of any size.
+pub fn seconds(t: Tm) -> Int { (first_day(t.year, t.month) + t.day - 1) * 86400 + t.hour * 3600 + t.minute * 60 + t.second }
+
+fn days() -> List[Str] { ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] }
+
+fn months() -> List[Str] { ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] }
+
+// The offset of the zone in seconds when its clocks show `wall`.
+pub fn offset(z: time.Zone, wall: Int) -> Int {
+    let a = offset_at(z, wall - offset_at(z, wall))
+    a
+}
+
+pub fn offset_at(z: time.Zone, s: Int) -> Int { time.offset_in(s * 1000 * 1ms, z) / 1min * 60 }
+
+// The offset without the hour of summer.
+fn standard(z: time.Zone, wall: Int) -> Int {
+    let s = wall - offset(z, wall)
+    offset_at(z, s) - (if time.is_dst_in(s * 1000 * 1ms, z) { 3600 } else { 0 })
+}
+
+// The week of the year by ISO 8601, and the year it is of.
+fn iso_week(t: Tm) -> (Int, Int) {
+    let wd = rem(t.weekday + 6, 7)
+    let w = div(t.yearday - wd + 10, 7)
+    if w < 1 {
+        let days = t.yearday + (if leap(t.year - 1) { 366 } else { 365 })
+        return (t.year - 1, div(days - wd + 10, 7))
+    }
+    if w == 53 {
+        let last = (if leap(t.year) { 366 } else { 365 }) - t.yearday
+        // the days left after this one, and the Thursday of its week
+        if last - 1 < 3 - wd { return (t.year + 1, 1) }
+    }
+    (t.year, w)
+}
+
+fn digits(n: Int, width: Int, pad: Str) -> Str {
+    let s = n.abs().to_str()
+    let sign = if n < 0 { "-" } else { "" }
+    let gap = (width - s.len() - sign.len()).max(0)
+    if pad == "0" { sign + text.repeat("0", gap) + s } else { text.repeat(pad, gap) + sign + s }
+}
+
+// `z` is the zone for `%Z`, `%z` and `%s`; `local` says the fields are in it.
+pub fn write(t: Tm, z: time.Zone, local: Bool, format: Str) -> Str {
+    let b = format.to_bytes()
+    let mut o = ""
+    let mut i = 0
+    let mut from = 0
+    while i < b.len() {
+        if b[i] != 37 {
+            i = i + 1
+            continue
+        }
+        o = o + format.slice(from, i)
+        from = i
+        i = i + 1
+        let mut pad = ""
+        let mut upper = false
+        let mut swap = false
+        while i < b.len() {
+            if b[i] == 95 { pad = "_" } else if b[i] == 45 { pad = "-" } else if b[i] == 48 { pad = "0" } else if b[i] == 94 { upper = true } else if b[i] == 35 { swap = true } else { break }
+            i = i + 1
+        }
+        let mut width = 0
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+            width = (width * 10 + b[i] - 48).min(1000)
+            i = i + 1
+        }
+        if i < b.len() && (b[i] == 69 || b[i] == 79) { i = i + 1 }
+        if i >= b.len() || b[i] >= 128 { continue }
+        let c = format.slice(i, i + 1)
+        i = i + 1
+        let number = |n: Int, w: Int, fill: Str| {
+            let fill = if pad == "_" || pad == "-" { " " } else if pad == "0" { "0" } else { fill }
+            digits(n, if pad == "-" { width } else { width.max(w) }, fill)
+        }
+        let again = |f: Str| { write(t, z, local, f) }
+        let mut s = match c {
+            "a" => days()[rem(t.weekday, 7)].slice(0, 3),
+            "A" => days()[rem(t.weekday, 7)],
+            "b" | "h" => months()[rem(t.month, 12)].slice(0, 3),
+            "B" => months()[rem(t.month, 12)],
+            "c" => again("%a %b %e %H:%M:%S %Y"),
+            "C" => number(div(t.year, 100), 2, "0"),
+            "d" => number(t.day, 2, "0"),
+            "D" | "x" => again("%m/%d/%y"),
+            "e" => number(t.day, 2, " "),
+            "F" => again("%Y-%m-%d"),
+            "g" => number(rem(iso_week(t).0, 100), 2, "0"),
+            "G" => number(iso_week(t).0, 1, "0"),
+            "H" => number(t.hour, 2, "0"),
+            "I" => number((t.hour + 11) % 12 + 1, 2, "0"),
+            "j" => number(t.yearday + 1, 3, "0"),
+            "k" => number(t.hour, 2, " "),
+            "l" => number((t.hour + 11) % 12 + 1, 2, " "),
+            "m" => number(t.month + 1, 2, "0"),
+            "M" => number(t.minute, 2, "0"),
+            "n" => "\n",
+            "p" => if swap == (t.hour < 12) {
+                if t.hour < 12 { "am" } else { "PM" }
+            } else {
+                if t.hour < 12 { "AM" } else {
+                    if swap { "pm" } else { "PM" }
+                }
+            },
+            "P" => if t.hour < 12 { "am" } else { "pm" },
+            "r" => again("%I:%M:%S %p"),
+            "R" => again("%H:%M"),
+            "s" => number(seconds(t) - (if local { offset(z, seconds(t)) } else { standard(z, seconds(t)) }), 1, "0"),
+            "S" => number(t.second, 2, "0"),
+            "t" => "\t",
+            "T" | "X" => again("%H:%M:%S"),
+            "u" => number(rem(t.weekday + 6, 7) + 1, 1, "0"),
+            "U" => number((t.yearday + 7 - t.weekday) / 7, 2, "0"),
+            "V" => number(iso_week(t).1, 2, "0"),
+            "w" => number(t.weekday, 1, "0"),
+            "W" => number((t.yearday + 7 - rem(t.weekday + 6, 7)) / 7, 2, "0"),
+            "y" => number(rem(t.year, 100), 2, "0"),
+            "Y" => number(t.year, 1, "0"),
+            "z" => {
+                let m = if local { offset(z, seconds(t)) / 60 } else { 0 }
+                (if m < 0 { "-" } else { "+" }) + digits(m.abs() / 60 * 100 + m.abs() % 60, if pad == "-" { 1 } else { 4 }.max(width - 1), if pad == "_" { " " } else { "0" })
+            },
+            "Z" => if local { time.abbr_in((seconds(t) - offset(z, seconds(t))) * 1000 * 1ms, z) } else { "GMT" },
+            "%" => "%",
+            _ => { continue },
+        }
+        if swap && c == "Z" { s = s.to_lower() } else if swap && "aAbBh".contains(c) { s = s.to_upper() }
+        if upper { s = s.to_upper() }
+        if s.len() < width {
+            s = text.repeat(if pad == "0" { "0" } else { " " }, width - s.len()) + s
+        }
+        o = o + s
+        from = i
+    }
+    o + format.slice(from, b.len())
+}
+
+struct Reader {
+    s: Str,
+    b: Bytes,
+    i: Int,
+    t: Tm,
+    // what has been read
+    pm: Int,
+    twelve: Bool,
+    century: Int,
+    short: Int,
+    has_day: Bool,
+    has_month: Bool,
+    has_weekday: Bool,
+    has_yearday: Bool,
+    dated: Bool,
+    sundays: Int,
+    mondays: Int,
+}
+
+fn space(c: Int) -> Bool { c == 32 || c >= 9 && c <= 13 }
+
+fn blanks(mut r: Reader) {
+    while r.i < r.b.len() && space(r.b[r.i]) { r.i = r.i + 1 }
+}
+
+// A number from `lo` to `hi` of at most `n` digits, -1 when there is none.
+fn number(mut r: Reader, lo: Int, hi: Int, n: Int) -> Int {
+    while r.i < r.b.len() && r.b[r.i] == 32 { r.i = r.i + 1 }
+    let mut v = 0
+    let from = r.i
+    while r.i < r.b.len() && r.i - from < n && r.b[r.i] >= 48 && r.b[r.i] <= 57 {
+        v = v * 10 + r.b[r.i] - 48
+        r.i = r.i + 1
+    }
+    if r.i == from || v < lo || v > hi { -1 } else { v }
+}
+
+fn name(mut r: Reader, names: List[Str]) -> Int {
+    let rest = r.s.slice(r.i, r.b.len()).to_lower()
+    for i in 0..<names.len() {
+        let long = names[i].to_lower()
+        for w in [long, long.slice(0, 3)] {
+            if rest.starts_with(w) {
+                r.i = r.i + w.len()
+                return i
+            }
+        }
+    }
+    -1
+}
+
+// `s` read as `format` says, when it does.
+pub fn read(s: Str, format: Str, z: time.Zone) -> Option[Tm] {
+    let mut r = Reader { s, b: s.to_bytes(), i: 0, t: Tm { year: 1900, month: 0, day: 0, hour: 0, minute: 0, second: 0, weekday: 8, yearday: 367 }, pm: -1, twelve: false, century: -1, short: -1, has_day: false, has_month: false, has_weekday: false, has_yearday: false, dated: false, sundays: -1, mondays: -1 }
+    if !follow(mut r, format, z) || r.i != r.b.len() { return None }
+    let mut t = r.t
+    if r.twelve && r.pm >= 0 { t.hour = t.hour % 12 + r.pm * 12 }
+    if r.century >= 0 {
+        t.year = r.century * 100 + (if r.short >= 0 { r.short } else { rem(t.year, 100) })
+    }
+    let mut has_day = r.has_day && r.has_month
+    if r.dated && !r.has_weekday {
+        if !has_day && r.has_yearday {
+            let d = from_seconds((first_day(t.year, 0) + t.yearday) * 86400)
+            if !r.has_month { t.month = d.month }
+            if !r.has_day { t.day = d.day }
+        }
+        t.weekday = from_seconds((first_day(t.year, t.month) + t.day - 1) * 86400).weekday
+    }
+    if (r.sundays >= 0 || r.mondays >= 0) && r.has_weekday && !(r.has_month && r.has_day) {
+        let of = if r.sundays >= 0 { 0 } else { 1 }
+        let jan = rem(first_day(t.year, 0) + 4, 7)
+        let week = if r.sundays >= 0 { r.sundays } else { r.mondays }
+        let day = rem(7 - (jan - of), 7) + (week - 1) * 7 + rem(t.weekday - of + 7, 7)
+        let d = from_seconds((first_day(t.year, 0) + day) * 86400)
+        t.month = d.month
+        t.day = d.day
+        if !r.has_yearday { t.yearday = day }
+    } else if r.dated && !r.has_yearday {
+        t.yearday = first_day(t.year, t.month) - first_day(t.year, 0) + t.day - 1
+    }
+    if t.weekday == 8 && t.day >= 1 && t.day <= 31 { t.weekday = from_seconds((first_day(t.year, t.month) + t.day - 1) * 86400).weekday }
+    if t.yearday == 367 && t.day >= 1 && t.day <= 31 { t.yearday = first_day(t.year, t.month) - first_day(t.year, 0) + t.day - 1 }
+    Some(t)
+}
+
+fn follow(mut r: Reader, format: Str, z: time.Zone) -> Bool {
+    let f = format.to_bytes()
+    let mut i = 0
+    while i < f.len() {
+        let c = f[i]
+        i = i + 1
+        if space(c) {
+            blanks(mut r)
+            continue
+        }
+        if c != 37 || i >= f.len() {
+            if r.i >= r.b.len() || r.b[r.i] != c { return false }
+            r.i = r.i + 1
+            continue
+        }
+        while i < f.len() - 1 && (f[i] == 95 || f[i] == 45 || f[i] == 48 || f[i] == 94 || f[i] == 35 || f[i] == 69 || f[i] == 79) { i = i + 1 }
+        if f[i] >= 128 { return false }
+        let what = format.slice(i, i + 1)
+        i = i + 1
+        let mut n = 0
+        match what {
+            "a" | "A" => {
+                n = name(mut r, days())
+                r.t.weekday = n
+                r.has_weekday = true
+            },
+            "b" | "B" | "h" => {
+                n = name(mut r, months())
+                r.t.month = n
+                r.has_month = true
+                r.dated = true
+            },
+            "c" => {
+                if !follow(mut r, "%a %b %e %H:%M:%S %Y", z) { return false }
+            },
+            "D" | "x" => {
+                if !follow(mut r, "%m/%d/%y", z) { return false }
+            },
+            "F" => {
+                if !follow(mut r, "%Y-%m-%d", z) { return false }
+            },
+            "r" => {
+                if !follow(mut r, "%I:%M:%S %p", z) { return false }
+            },
+            "R" => {
+                if !follow(mut r, "%H:%M", z) { return false }
+            },
+            "T" | "X" => {
+                if !follow(mut r, "%H:%M:%S", z) { return false }
+            },
+            "C" => {
+                n = number(mut r, 0, 99, 2)
+                r.century = n
+                r.dated = true
+            },
+            "d" | "e" => {
+                n = number(mut r, 1, 31, 2)
+                r.t.day = n
+                r.has_day = true
+                r.dated = true
+            },
+            "H" | "k" => {
+                n = number(mut r, 0, 23, 2)
+                r.t.hour = n
+                r.twelve = false
+            },
+            "I" | "l" => {
+                n = number(mut r, 1, 12, 2)
+                r.t.hour = n % 12
+                r.twelve = true
+            },
+            "j" => {
+                n = number(mut r, 1, 366, 3)
+                r.t.yearday = n - 1
+                r.has_yearday = true
+            },
+            "m" => {
+                n = number(mut r, 1, 12, 2)
+                r.t.month = n - 1
+                r.has_month = true
+                r.dated = true
+            },
+            "M" => {
+                n = number(mut r, 0, 59, 2)
+                r.t.minute = n
+            },
+            "S" => {
+                n = number(mut r, 0, 61, 2)
+                r.t.second = n
+            },
+            "n" | "t" => { blanks(mut r) },
+            "p" | "P" => {
+                let two = r.s.slice(r.i, (r.i + 2).min(r.b.len())).to_lower()
+                n = if two == "am" { 0 } else if two == "pm" { 1 } else { -1 }
+                r.pm = n
+                r.i = r.i + 2
+            },
+            "s" => {
+                n = number(mut r, 0, 1 << 60, 18)
+                r.t = from_seconds(n + offset_at(z, n))
+                r.has_weekday = true
+                r.has_yearday = true
+                r.has_month = true
+                r.has_day = true
+            },
+            "u" => {
+                n = number(mut r, 1, 7, 1)
+                r.t.weekday = n % 7
+                r.has_weekday = true
+            },
+            "w" => {
+                n = number(mut r, 0, 6, 1)
+                r.t.weekday = n
+                r.has_weekday = true
+            },
+            "g" => { n = number(mut r, 0, 99, 2) },
+            "G" => { n = number(mut r, 0, 9999, 4) },
+            "U" => {
+                n = number(mut r, 0, 53, 2)
+                r.sundays = n
+            },
+            "W" => {
+                n = number(mut r, 0, 53, 2)
+                r.mondays = n
+            },
+            "V" => { n = number(mut r, 0, 53, 2) },
+            "y" => {
+                n = number(mut r, 0, 99, 2)
+                r.short = n
+                r.t.year = if n >= 69 { 1900 + n } else { 2000 + n }
+                r.dated = true
+            },
+            "Y" => {
+                n = number(mut r, 0, 9999, 4)
+                r.t.year = n
+                r.century = -1
+                r.dated = true
+            },
+            "z" => {
+                blanks(mut r)
+                if r.i >= r.b.len() { return false }
+                if r.b[r.i] == 90 { r.i = r.i + 1 } else {
+                    if r.b[r.i] != 43 && r.b[r.i] != 45 { return false }
+                    r.i = r.i + 1
+                    let mut k = 0
+                    while k < 4 && r.i < r.b.len() {
+                        if r.b[r.i] == 58 && k == 2 { r.i = r.i + 1 }
+                        if r.i >= r.b.len() || r.b[r.i] < 48 || r.b[r.i] > 57 { break }
+                        k = k + 1
+                        r.i = r.i + 1
+                    }
+                    if k != 2 && k != 4 { return false }
+                }
+            },
+            "Z" => {
+                blanks(mut r)
+                while r.i < r.b.len() && !space(r.b[r.i]) { r.i = r.i + 1 }
+            },
+            "%" => {
+                if r.i >= r.b.len() || r.b[r.i] != 37 { return false }
+                r.i = r.i + 1
+            },
+            _ => { return false },
+        }
+        if n < 0 { return false }
+    }
+    true
+}
+
+test "dates" {
+    for s in [0, 86399, 951782400, 1425599507, -1, -99999999999, 253402300800] { assert_eq(seconds(from_seconds(s)), s) }
+    let z = time.utc()
+    assert_eq(write(from_seconds(1425599507), z, false, "%a %FT%TZ %j %G-W%V"), "Thu 2015-03-05T23:51:47Z 064 2015-W10")
+    assert_eq(seconds(read("2015-03-05T23:51:47Z", "%Y-%m-%dT%H:%M:%SZ", z) ?? from_seconds(0)), 1425599507)
+    assert(read("x", "%Y", z).is_none())
+}

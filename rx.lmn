@@ -1,0 +1,1202 @@
+// Regular expressions as jq has them (Oniguruma's, with Perl's syntax), found
+// by trying each way in turn. A state that failed once is not tried again, so
+// patterns without back references take time in proportion to the text.
+use cats
+use tape
+use unicode
+
+pub struct Regex {
+    // each step: what it does and its operands
+    op: List[Int],
+    a: List[Int],
+    b: List[Int],
+    sets: List[Set],
+    // the name of each group, "" for none
+    pub names: List[Str],
+    slots: Int,
+    longest: Bool,
+    skip: Bool,
+    // whether a state may be told by its step and place alone
+    simple: Bool,
+    // the characters a match can start with
+    first: Option[Set],
+}
+
+struct Set {
+    // the first 128 characters, a bit each
+    lo: Int,
+    hi: Int,
+    ranges: List[(Int, Int)],
+    // a bit for each general category
+    cats: Int,
+    neg: Bool,
+    fold: Bool,
+}
+
+enum Node {
+    Nothing,
+    One(Int),
+    Char(Int),
+    Row(List[Node]),
+    Any(List[Node]),
+    // least, most (-1: no end), 0 greedy, 1 lazy, 2 possessive
+    Many(Node, Int, Int, Int),
+    Group(Int, Node),
+    // 0 ahead, 1 not ahead, 2 behind, 3 not behind, 4 atomic
+    Look(Int, Node),
+    Is(Int),
+    Same(List[Int], Bool),
+    Again(Int),
+    Keep,
+}
+
+struct Parser {
+    s: List[Int],
+    i: Int,
+    wrong: Str,
+    sets: List[Set],
+    names: List[Str],
+    // `i`, `x`, `.` takes a newline, `$` and `^` are of the whole text
+    fold: Bool,
+    spaced: Bool,
+    dot: Bool,
+    single: Bool,
+    simple: Bool,
+    // names used before their groups are known, by place in `wants`
+    wants: List[Str],
+    deep: Int,
+}
+
+fn fail(mut p: Parser, what: Str) -> Node {
+    if p.wrong == "" { p.wrong = what }
+    p.i = p.s.len()
+    Nothing
+}
+
+fn peek(p: Parser, n: Int) -> Int { p.s.get(p.i + n) ?? -1 }
+
+fn eat(mut p: Parser, c: Int) -> Bool {
+    if peek(p, 0) != c { return false }
+    p.i = p.i + 1
+    true
+}
+
+fn text(p: Parser, from: Int, to: Int) -> Str { unicode.from_code_points(p.s.take(to).skip(from)) }
+
+// ---------- sets ----------
+
+fn empty() -> Set { Set { lo: 0, hi: 0, ranges: [], cats: 0, neg: false, fold: false } }
+
+fn put(mut s: Set, a: Int, b: Int) {
+    for c in a..<(b + 1).min(128) {
+        if c < 64 { s.lo = s.lo | 1 << c } else { s.hi = s.hi | 1 << (c - 64) }
+    }
+    if b >= 128 { s.ranges.push((a.max(128), b)) }
+}
+
+fn put_cats(mut s: Set, mask: Int, neg: Bool) {
+    let mask = if neg { ((1 << 30) - 1) ^ mask } else { mask }
+    let t = cats.ascii()
+    for c in 0..<128 {
+        if mask >> cats.number(t[c]) & 1 == 1 { put(mut s, c, c) }
+    }
+    s.cats = s.cats | mask
+}
+
+fn low(s: Set, c: Int) -> Bool {
+    if c < 64 { s.lo >> c & 1 == 1 } else { s.hi >> (c - 64) & 1 == 1 }
+}
+
+// Sets what upper and lower case add, and what `^` takes away, for the first 128.
+fn done(mut s: Set, fold: Bool, neg: Bool) {
+    s.fold = fold
+    s.neg = neg
+    if fold {
+        for c in 65..<91 {
+            if low(s, c) || low(s, c + 32) {
+                put(mut s, c, c)
+                put(mut s, c + 32, c + 32)
+            }
+        }
+    }
+    if neg {
+        s.lo = -1 ^ s.lo
+        s.hi = -1 ^ s.hi
+    }
+}
+
+fn cased(c: Int, upper: Bool) -> Int {
+    let s = c.to_char()
+    let t = unicode.code_points(if upper { unicode.upper(s) } else { unicode.lower(s) })
+    if t.len() == 1 { t[0] } else { c }
+}
+
+fn has(s: Set, c: Int, table: cats.Cats) -> Bool {
+    if c < 128 { return low(s, c) }
+    let mut yes = within(s, c, table)
+    if !yes && s.fold {
+        for d in [cased(c, false), cased(c, true)] {
+            if d != c && (if d < 128 { low(s, d) != s.neg } else { within(s, d, table) }) { yes = true }
+        }
+    }
+    yes != s.neg
+}
+
+fn within(s: Set, c: Int, table: cats.Cats) -> Bool {
+    for (a, b) in s.ranges {
+        if c >= a && c <= b { return true }
+    }
+    s.cats != 0 && s.cats >> table.of(c) & 1 == 1
+}
+
+fn mask(names: Str) -> Int {
+    let all = "Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co Cn".split(" ")
+    let mut m = 0
+    for n in names.split(" ") {
+        for i in 0..<all.len() {
+            if all[i] == n || n.len() == 1 && all[i].starts_with(n) { m = m | 1 << i }
+        }
+    }
+    m
+}
+
+// `\w`, `[:alpha:]`, `\p{Lu}`: adds them to `s`, false for a name there is none of.
+fn property(mut s: Set, name: Str, neg: Bool) -> Bool {
+    let n = name.to_lower().replace("_", "").replace(" ", "").replace("-", "")
+    let m = match n {
+        "w" | "word" => "L M N Pc",
+        "d" | "digit" | "nd" | "decimalnumber" => "Nd",
+        "s" | "space" | "whitespace" => {
+            let mut t = empty()
+            put_cats(mut t, mask("Z"), false)
+            put(mut t, 9, 13)
+            put(mut t, 0x85, 0x85)
+            if neg {
+                put_cats(mut s, mask("L M N P S C"), false)
+                for c in 9..<14 {
+                    if c < 64 { s.lo = s.lo & (-1 ^ (1 << c)) }
+                }
+                return true
+            }
+            s.lo = s.lo | t.lo
+            s.hi = s.hi | t.hi
+            s.cats = s.cats | t.cats
+            s.ranges.push((0x85, 0x85))
+            return true
+        },
+        "alpha" | "alphabetic" => "L M Nl",
+        "alnum" => "L M N",
+        "upper" | "uppercase" | "lu" | "uppercaseletter" => "Lu",
+        "lower" | "lowercase" | "ll" | "lowercaseletter" => "Ll",
+        "punct" => "P S",
+        "cntrl" | "cc" | "control" => "Cc",
+        "graph" => "L M N P S Cf Co",
+        "print" => "L M N P S Zs Cf Co",
+        "any" => "L M N P S Z C",
+        "letter" => "L",
+        "mark" => "M",
+        "number" => "N",
+        "punctuation" => "P",
+        "symbol" => "S",
+        "separator" => "Z",
+        "other" => "C",
+        "blank" | "xdigit" | "ascii" => {
+            let mut t = empty()
+            match n {
+                "blank" => {
+                    put_cats(mut t, mask("Zs"), false)
+                    put(mut t, 9, 9)
+                },
+                "ascii" => put(mut t, 0, 127),
+                _ => {
+                    put(mut t, 48, 57)
+                    put(mut t, 65, 70)
+                    put(mut t, 97, 102)
+                },
+            }
+            s.lo = s.lo | (if neg { -1 ^ t.lo } else { t.lo })
+            s.hi = s.hi | (if neg { -1 ^ t.hi } else { t.hi })
+            if neg { s.ranges.push((128, 0x10ffff)) } else { s.cats = s.cats | t.cats }
+            return true
+        },
+        _ => {
+            if n.len() > 2 || n == "" { return false }
+            n.slice(0, 1).to_upper() + n.slice(1, n.len())
+        },
+    }
+    let k = mask(m)
+    if k == 0 { return false }
+    put_cats(mut s, k, neg)
+    true
+}
+
+fn set(mut p: Parser, s: Set) -> Node {
+    p.sets.push(s)
+    One(p.sets.len() - 1)
+}
+
+fn char(mut p: Parser, c: Int) -> Node {
+    if !p.fold { return Char(c) }
+    let mut s = empty()
+    put(mut s, c, c)
+    if c >= 128 {
+        for d in [cased(c, false), cased(c, true)] { put(mut s, d, d) }
+    }
+    done(mut s, true, false)
+    if c < 128 && !(c | 32 >= 97 && c | 32 <= 122) { return Char(c) }
+    set(mut p, s)
+}
+
+// ---------- reading a pattern ----------
+
+fn alternatives(mut p: Parser) -> Node {
+    p.deep = p.deep + 1
+    if p.deep > 200 { return fail(mut p, "too deep nest level") }
+    let (fold, spaced, dot, single) = (p.fold, p.spaced, p.dot, p.single)
+    let mut all: List[Node] = [row(mut p)]
+    while eat(mut p, 124) { all.push(row(mut p)) }
+    p.fold = fold
+    p.spaced = spaced
+    p.dot = dot
+    p.single = single
+    p.deep = p.deep - 1
+    if all.len() == 1 { all[0] } else { Any(all) }
+}
+
+fn row(mut p: Parser) -> Node {
+    let mut xs: List[Node] = []
+    while p.i < p.s.len() && peek(p, 0) != 124 && peek(p, 0) != 41 {
+        if p.spaced {
+            let c = peek(p, 0)
+            if c == 32 || c >= 9 && c <= 13 {
+                p.i = p.i + 1
+                continue
+            }
+            if c == 35 {
+                while p.i < p.s.len() && peek(p, 0) != 10 { p.i = p.i + 1 }
+                continue
+            }
+        }
+        // `\Q...\E`
+        if peek(p, 0) == 92 && peek(p, 1) == 81 {
+            p.i = p.i + 2
+            while p.i < p.s.len() && !(peek(p, 0) == 92 && peek(p, 1) == 69) {
+                let c = peek(p, 0)
+                p.i = p.i + 1
+                xs.push(char(mut p, c))
+            }
+            p.i = (p.i + 2).min(p.s.len())
+            continue
+        }
+        xs.push(repeated(mut p))
+    }
+    if xs.len() == 1 { xs[0] } else { Row(xs) }
+}
+
+// `{n}`, `{n,}` or `{n,m}` at the place, and past it.
+fn bounds(mut p: Parser) -> Option[(Int, Int)] {
+    let mut k = 1
+    let mut lo = 0
+    let from = k
+    while peek(p, k) >= 48 && peek(p, k) <= 57 {
+        lo = (lo * 10 + peek(p, k) - 48).min(1000000)
+        k = k + 1
+    }
+    if k == from { return None }
+    let mut hi = lo
+    if peek(p, k) == 44 {
+        k = k + 1
+        let at = k
+        hi = 0
+        while peek(p, k) >= 48 && peek(p, k) <= 57 {
+            hi = (hi * 10 + peek(p, k) - 48).min(1000000)
+            k = k + 1
+        }
+        if k == at { hi = -1 }
+    }
+    if peek(p, k) != 125 { return None }
+    p.i = p.i + k + 1
+    Some((lo, hi))
+}
+
+fn repeated(mut p: Parser) -> Node {
+    let c = peek(p, 0)
+    if c == 42 || c == 43 || c == 63 || c == 123 && bounds(mut p).is_some() { return fail(mut p, "target of repeat operator is not specified") }
+    let mut x = atom(mut p)
+    while p.wrong == "" {
+        let c = peek(p, 0)
+        let mut lo = 0
+        let mut hi = -1
+        let mut counted = false
+        if c == 42 || c == 43 || c == 63 {
+            p.i = p.i + 1
+            lo = if c == 43 { 1 } else { 0 }
+            hi = if c == 63 { 1 } else { -1 }
+        } else if c == 123 && let Some((a, b)) = bounds(mut p) {
+            if a > 100000 || b > 100000 { return fail(mut p, "too big number for repeat range") }
+            if b >= 0 && b < a { return fail(mut p, "upper is smaller than lower in repeat range") }
+            lo = a
+            hi = b
+            counted = true
+        } else { break }
+        if let Look(k, _) = x && k < 4 { return fail(mut p, "target of repeat operator is invalid") }
+        if let Is(_) = x { return fail(mut p, "target of repeat operator is invalid") }
+        let mut how = 0
+        if eat(mut p, 63) { how = 1 } else if !counted && eat(mut p, 43) { how = 2 }
+        x = Many(x, lo, hi, how)
+    }
+    x
+}
+
+fn name(mut p: Parser, close: Int) -> Str {
+    let from = p.i
+    while p.i < p.s.len() && peek(p, 0) != close { p.i = p.i + 1 }
+    let s = text(p, from, p.i)
+    let whole = eat(mut p, close)
+    if s == "" {
+        let _ = fail(mut p, "group name is empty")
+        return ""
+    }
+    let c = s.to_bytes()[0]
+    let odd = !whole || c < 65 && c != 45 && !(c >= 48 && c <= 57)
+    if odd {
+        let _ = fail(mut p, "invalid group name <{s}>")
+    }
+    s
+}
+
+fn grouped(mut p: Parser) -> Node {
+    if !eat(mut p, 63) {
+        if peek(p, 0) == 42 { return fail(mut p, "invalid callout name") }
+        p.names.push("")
+        let n = p.names.len()
+        let x = alternatives(mut p)
+        return Group(n, x)
+    }
+    let c = peek(p, 0)
+    p.i = p.i + 1
+    let d = peek(p, 0)
+    match c {
+        -1 => fail(mut p, "end pattern in group"),
+        58 => alternatives(mut p),
+        61 => Look(0, alternatives(mut p)),
+        33 => Look(1, alternatives(mut p)),
+        62 => Look(4, alternatives(mut p)),
+        35 => {
+            while p.i < p.s.len() && peek(p, 0) != 41 { p.i = p.i + 1 }
+            Nothing
+        },
+        60 | 39 => {
+            if c == 60 && (d == 61 || d == 33) {
+                p.i = p.i + 1
+                return Look(if d == 61 { 2 } else { 3 }, alternatives(mut p))
+            }
+            let s = name(mut p, if c == 60 { 62 } else { 39 })
+            if p.wrong == "" && s.to_bytes()[0] < 65 { return fail(mut p, "invalid group name <{s}>") }
+            p.names.push(s)
+            let n = p.names.len()
+            Group(n, alternatives(mut p))
+        },
+        _ => {
+            p.i = p.i - 1
+            let mut on = true
+            while p.i < p.s.len() {
+                let f = peek(p, 0)
+                p.i = p.i + 1
+                match f {
+                    45 => { on = false },
+                    105 => { p.fold = on },
+                    120 => { p.spaced = on },
+                    115 => { p.dot = on },
+                    109 => { p.single = !on },
+                    41 => {
+                        // for the rest of what is around
+                        p.i = p.i - 1
+                        return Nothing
+                    },
+                    58 => {
+                        let (fold, spaced, dot, single) = (p.fold, p.spaced, p.dot, p.single)
+                        let x = alternatives(mut p)
+                        // `atom` puts back what was before
+                        let _ = (fold, spaced, dot, single)
+                        return Row([x])
+                    },
+                    _ => { return fail(mut p, "undefined group option") },
+                }
+            }
+            fail(mut p, "end pattern in group")
+        },
+    }
+}
+
+fn atom(mut p: Parser) -> Node {
+    let c = peek(p, 0)
+    p.i = p.i + 1
+    match c {
+        40 => {
+            let flags = (p.fold, p.spaced, p.dot, p.single)
+            let from = p.i
+            let x = grouped(mut p)
+            if p.wrong != "" { return x }
+            if !eat(mut p, 41) { return fail(mut p, "end pattern with unmatched parenthesis") }
+            // `(?i)` holds on; `(?i:...)` does not
+            let alone = if let Nothing = x { true } else { false }
+            if !alone { (p.fold, p.spaced, p.dot, p.single) = flags }
+            x
+        },
+        46 => {
+            let mut s = empty()
+            if !p.dot { put(mut s, 10, 10) }
+            done(mut s, false, true)
+            set(mut p, s)
+        },
+        94 => Is(if p.single { 0 } else { 1 }),
+        36 => Is(if p.single { 2 } else { 3 }),
+        91 => class(mut p),
+        92 => escape(mut p),
+        _ => char(mut p, c),
+    }
+}
+
+fn hex(c: Int) -> Int {
+    if c < 0 { -1 } else { tape.nibble(c.min(127)) }
+}
+
+// The character an escape stands for, -1 for one that is not a character.
+fn plain_escape(mut p: Parser) -> Int {
+    let c = peek(p, 0)
+    p.i = p.i + 1
+    match c {
+        110 => 10,
+        116 => 9,
+        114 => 13,
+        102 => 12,
+        118 => 11,
+        97 => 7,
+        101 => 27,
+        99 => {
+            let d = peek(p, 0)
+            p.i = p.i + 1
+            d & 31
+        },
+        120 => {
+            let mut n = 0
+            if eat(mut p, 123) {
+                while hex(peek(p, 0)) >= 0 {
+                    n = (n * 16 + hex(peek(p, 0))).min(0x110000)
+                    p.i = p.i + 1
+                }
+                if !eat(mut p, 125) || n > 0x10ffff {
+                    let _ = fail(mut p, "invalid code point value")
+                }
+                return n
+            }
+            let mut k = 0
+            while k < 2 && hex(peek(p, 0)) >= 0 {
+                n = n * 16 + hex(peek(p, 0))
+                p.i = p.i + 1
+                k = k + 1
+            }
+            if n >= 128 {
+                let _ = fail(mut p, "too short multibyte code string")
+            }
+            n
+        },
+        _ => {
+            if c >= 48 && c <= 55 {
+                let mut n = c - 48
+                let mut k = 1
+                while k < 3 && peek(p, 0) >= 48 && peek(p, 0) <= 55 {
+                    n = n * 8 + peek(p, 0) - 48
+                    p.i = p.i + 1
+                    k = k + 1
+                }
+                return n
+            }
+            p.i = p.i - 1
+            -1
+        },
+    }
+}
+
+// `\d`, `\p{L}` and their kin: true when `s` got one.
+fn kind(mut p: Parser, mut s: Set) -> Bool {
+    let c = peek(p, 0)
+    if c == 100 || c == 119 || c == 115 || c == 68 || c == 87 || c == 83 {
+        p.i = p.i + 1
+        return property(mut s, (c | 32).to_char(), c < 97)
+    }
+    if (c == 112 || c == 80) && peek(p, 1) == 123 {
+        p.i = p.i + 2
+        let mut neg = c == 80
+        if eat(mut p, 94) { neg = !neg }
+        let from = p.i
+        while p.i < p.s.len() && peek(p, 0) != 125 { p.i = p.i + 1 }
+        let n = text(p, from, p.i)
+        if !eat(mut p, 125) || !property(mut s, n, neg) {
+            let _ = fail(mut p, "invalid character property name \{{n}\}")
+        }
+        return true
+    }
+    false
+}
+
+fn escape(mut p: Parser) -> Node {
+    let c = peek(p, 0)
+    if c < 0 { return fail(mut p, "end pattern at escape") }
+    let mut s = empty()
+    if kind(mut p, mut s) {
+        done(mut s, false, false)
+        return set(mut p, s)
+    }
+    p.i = p.i + 1
+    match c {
+        65 => { return Is(0) },
+        122 => { return Is(4) },
+        90 => { return Is(2) },
+        98 => { return Is(5) },
+        66 => { return Is(6) },
+        71 => { return Is(7) },
+        75 => { return Keep },
+        82 => {
+            // \R: a line break of any kind
+            let mut t = empty()
+            put(mut t, 10, 13)
+            put(mut t, 0x85, 0x85)
+            put(mut t, 0x2028, 0x2029)
+            done(mut t, false, false)
+            return Look(4, Any([Row([Char(13), Char(10)]), set(mut p, t)]))
+        },
+        78 | 79 => {
+            if c == 78 { put(mut s, 10, 10) }
+            done(mut s, false, true)
+            return set(mut p, s)
+        },
+        88 => {
+            // \X: a character with the marks on it
+            done(mut s, false, true)
+            let mut t = empty()
+            put_cats(mut t, mask("M"), false)
+            put(mut t, 0x200d, 0x200d)
+            done(mut t, false, false)
+            let any = set(mut p, s)
+            let marks = set(mut p, t)
+            return Look(4, Row([any, Many(marks, 0, -1, 0)]))
+        },
+        107 | 103 if peek(p, 0) == 60 || peek(p, 0) == 39 => {
+            let close = if peek(p, 0) == 60 { 62 } else { 39 }
+            p.i = p.i + 1
+            let n = name(mut p, close)
+            p.simple = false
+            p.wants.push(n)
+            return if c == 107 { Same([-1 - (p.wants.len() - 1)], p.fold) } else { Again(-1 - (p.wants.len() - 1)) }
+        },
+        _ => {},
+    }
+    if c >= 49 && c <= 57 {
+        let mut n = c - 48
+        let from = p.i
+        while peek(p, 0) >= 48 && peek(p, 0) <= 57 && n < 1000 {
+            n = n * 10 + peek(p, 0) - 48
+            p.i = p.i + 1
+        }
+        if n < 10 || n <= p.names.len() {
+            p.simple = false
+            p.wants.push("{n}")
+            return Same([-1 - (p.wants.len() - 1)], p.fold)
+        }
+        p.i = from
+    }
+    p.i = p.i - 1
+    let e = plain_escape(mut p)
+    if e >= 0 { return char(mut p, e) }
+    p.i = p.i + 1
+    char(mut p, c)
+}
+
+fn class(mut p: Parser) -> Node {
+    let mut s = empty()
+    let neg = eat(mut p, 94)
+    let mut start = true
+    while p.wrong == "" {
+        let c = peek(p, 0)
+        if c < 0 { return fail(mut p, "premature end of char-class") }
+        if c == 93 && !start {
+            p.i = p.i + 1
+            break
+        }
+        start = false
+        if c == 91 && peek(p, 1) == 58 {
+            let mut k = 2
+            while peek(p, k) >= 97 && peek(p, k) <= 122 || k == 2 && peek(p, k) == 94 { k = k + 1 }
+            if peek(p, k) == 58 && peek(p, k + 1) == 93 {
+                let not = peek(p, 2) == 94
+                let n = text(p, p.i + (if not { 3 } else { 2 }), p.i + k)
+                if !["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit", "word"].contains(n) || !property(mut s, n, not) { return fail(mut p, "invalid POSIX bracket type") }
+                p.i = p.i + k + 2
+                continue
+            }
+        }
+        p.i = p.i + 1
+        let mut a = c
+        if c == 92 {
+            if peek(p, 0) < 0 { return fail(mut p, "end pattern at escape") }
+            if kind(mut p, mut s) { continue }
+            if peek(p, 0) == 98 {
+                p.i = p.i + 1
+                a = 8
+            } else {
+                a = plain_escape(mut p)
+                if a < 0 {
+                    a = peek(p, 0)
+                    p.i = p.i + 1
+                }
+            }
+        }
+        let mut b = a
+        if peek(p, 0) == 45 && peek(p, 1) != 93 && peek(p, 1) >= 0 {
+            p.i = p.i + 1
+            b = peek(p, 0)
+            p.i = p.i + 1
+            if b == 92 {
+                let mut t = empty()
+                if kind(mut p, mut t) { return fail(mut p, "char-class value at end of range") }
+                b = plain_escape(mut p)
+                if b < 0 {
+                    b = peek(p, 0)
+                    p.i = p.i + 1
+                }
+            }
+            if b < a { return fail(mut p, "empty range in char class") }
+        }
+        put(mut s, a, b)
+    }
+    done(mut s, p.fold, neg)
+    set(mut p, s)
+}
+
+// ---------- to steps ----------
+
+// 0 the end, 1 a character, 2 one of a set, 3 try `a` then `b`, 4 go to `a`,
+// 5 keep the place in slot `a`, 6 an assertion, 7 look (kind `a`, ends at
+// `b`), 8 the same text as group `a`, 9 run group `a`, 10 leave the loop
+// (to `b`) when slot `a` is this place, 11 the match starts here
+fn emit(mut r: Regex, op: Int, a: Int, b: Int) -> Int {
+    r.op.push(op)
+    r.a.push(a)
+    r.b.push(b)
+    r.op.len() - 1
+}
+
+fn code(mut r: Regex, x: Node, p: Parser) -> Bool {
+    if r.op.len() > 200000 { return false }
+    match x {
+        Nothing => {},
+        One(s) => {
+            let _ = emit(mut r, 2, s, 0)
+        },
+        Char(c) => {
+            let _ = emit(mut r, 1, c, 0)
+        },
+        Row(xs) => {
+            for y in xs {
+                if !code(mut r, y, p) { return false }
+            }
+        },
+        Any(xs) => {
+            let mut ends: List[Int] = []
+            for i in 0..<xs.len() {
+                if i + 1 == xs.len() {
+                    if !code(mut r, xs[i], p) { return false }
+                    break
+                }
+                let s = emit(mut r, 3, r.op.len() + 1, 0)
+                if !code(mut r, xs[i], p) { return false }
+                ends.push(emit(mut r, 4, 0, 0))
+                r.b[s] = r.op.len()
+            }
+            for e in ends { r.a[e] = r.op.len() }
+        },
+        Many(y, lo, hi, how) => {
+            if how == 2 { return code(mut r, Look(4, Many(y, lo, hi, 0)), p) }
+            for _ in 0..<lo {
+                if !code(mut r, y, p) { return false }
+            }
+            if hi < 0 {
+                let slot = r.slots
+                let may = hollow(y)
+                if may { r.slots = r.slots + 1 }
+                let s = emit(mut r, 3, 0, 0)
+                if may {
+                    let _ = emit(mut r, 5, slot, 0)
+                }
+                if !code(mut r, y, p) { return false }
+                let check = if may { emit(mut r, 10, slot, 0) } else { -1 }
+                let _ = emit(mut r, 4, s, 0)
+                let end = r.op.len()
+                if check >= 0 { r.b[check] = end }
+                r.a[s] = if how == 1 { end } else { s + 1 }
+                r.b[s] = if how == 1 { s + 1 } else { end }
+                return true
+            }
+            let mut splits: List[Int] = []
+            for _ in lo..<hi {
+                splits.push(emit(mut r, 3, 0, 0))
+                if !code(mut r, y, p) { return false }
+            }
+            for s in splits {
+                r.a[s] = if how == 1 { r.op.len() } else { s + 1 }
+                r.b[s] = if how == 1 { s + 1 } else { r.op.len() }
+            }
+        },
+        Group(n, y) => {
+            let _ = emit(mut r, 5, n * 2, 0)
+            if !code(mut r, y, p) { return false }
+            let _ = emit(mut r, 5, n * 2 + 1, 0)
+        },
+        Look(k, y) => {
+            let s = emit(mut r, 7, k, 0)
+            if !code(mut r, y, p) { return false }
+            r.b[s] = emit(mut r, 0, 0, 0)
+        },
+        Is(k) => {
+            let _ = emit(mut r, 6, k, 0)
+        },
+        // the last group of the name that has a text: tried from the last on
+        Same(ns, fold) => {
+            let all = groups_of(p, p.wants[-1 - ns[0]])
+            for i in 0..<all.len() {
+                let _ = emit(mut r, 8, all[all.len() - 1 - i], (if fold { 1 } else { 0 }) | (if i + 1 == all.len() { 2 } else { 0 }))
+            }
+        },
+        Again(n) => {
+            let all = groups_of(p, p.wants[-1 - n])
+            let _ = emit(mut r, 9, all[0], 0)
+        },
+        Keep => {
+            let _ = emit(mut r, 11, 0, 0)
+        },
+    }
+    true
+}
+
+fn groups_of(p: Parser, name: Str) -> List[Int] {
+    if let Some(n) = name.parse_int() {
+        return if n >= 0 && n <= p.names.len() { [n] } else { [] }
+    }
+    let mut ns: List[Int] = []
+    for i in 0..<p.names.len() {
+        if p.names[i] == name { ns.push(i + 1) }
+    }
+    ns
+}
+
+// Whether it can match no text.
+fn hollow(x: Node) -> Bool {
+    match x {
+        One(_) | Char(_) => false,
+        Row(xs) => xs.all(hollow),
+        Any(xs) => xs.any(hollow),
+        Many(y, lo, _, _) => lo == 0 || hollow(y),
+        Group(_, y) => hollow(y),
+        Look(4, y) => hollow(y),
+        _ => true,
+    }
+}
+
+// Adds what `x` can start with to `s`; true when that is all there is to it,
+// false when what follows matters too. `ok` goes when it can't be told.
+fn starts(x: Node, sets: List[Set], mut s: Set, mut ok: Bool) -> Bool {
+    match x {
+        Char(c) => {
+            put(mut s, c, c)
+            true
+        },
+        One(i) => {
+            let t = sets[i]
+            s.lo = s.lo | t.lo
+            s.hi = s.hi | t.hi
+            // all others may do
+            s.ranges.push((128, 0x10ffff))
+            true
+        },
+        Row(xs) => {
+            for y in xs {
+                if starts(y, sets, mut s, mut ok) { return true }
+            }
+            false
+        },
+        Any(xs) => {
+            let mut all = true
+            for y in xs {
+                if !starts(y, sets, mut s, mut ok) { all = false }
+            }
+            all
+        },
+        Many(y, lo, _, _) => starts(y, sets, mut s, mut ok) && lo > 0,
+        Group(_, y) => starts(y, sets, mut s, mut ok),
+        Look(4, y) => starts(y, sets, mut s, mut ok),
+        Nothing | Look(..) | Is(_) => false,
+        _ => {
+            ok = false
+            true
+        },
+    }
+}
+
+pub fn compile(pattern: Str, flags: Str) -> Result[Regex, Str] {
+    let mut p = Parser { s: unicode.code_points(pattern), i: 0, wrong: "", sets: [], names: [], fold: false, spaced: false, dot: false, single: true, simple: true, wants: [], deep: 0 }
+    let mut longest = false
+    let mut skip = false
+    for f in flags.chars() {
+        match f {
+            "g" => {},
+            "i" => { p.fold = true },
+            "x" => { p.spaced = true },
+            "s" => { p.single = true },
+            "p" => {
+                p.dot = true
+                p.single = true
+            },
+            "l" => { longest = true },
+            "n" => { skip = true },
+            _ => { return Err("{flags} is not a valid modifier string") },
+        }
+    }
+    let x = alternatives(mut p)
+    if p.wrong == "" && p.i < p.s.len() {
+        let _ = fail(mut p, "unmatched close parenthesis")
+    }
+    for w in p.wants {
+        if groups_of(p, w).is_empty() {
+            let _ = fail(mut p, if w.parse_int().is_some() { "invalid backref number/name" } else { "undefined name <{w}> reference" })
+        }
+    }
+    if p.wrong != "" { return Err("Regex failure: {p.wrong}") }
+    let mut r = Regex { op: [], a: [], b: [], sets: p.sets, names: p.names, slots: p.names.len() * 2 + 2, longest, skip, simple: p.simple, first: None }
+    if !code(mut r, x, p) { return Err("Regex failure: too big wide-char value") }
+    let _ = emit(mut r, 0, 0, 0)
+    let mut s = empty()
+    let mut ok = true
+    if starts(x, p.sets, mut s, mut ok) && ok { r.first = Some(s) }
+    Ok(r)
+}
+
+// ---------- matching ----------
+
+pub struct Text {
+    pub s: Str,
+    b: Bytes,
+    // the characters, and the byte each starts at, unless all are ASCII
+    chars: List[Int],
+    at: List[Int],
+    pub n: Int,
+    table: cats.Cats,
+}
+
+pub fn text_of(s: Str) -> Text {
+    let b = s.to_bytes()
+    let mut easy = true
+    for i in 0..<b.len() {
+        if b[i] >= 128 {
+            easy = false
+            break
+        }
+    }
+    if easy { return Text { s, b, chars: [], at: [], n: b.len(), table: cats.none() } }
+    let mut chars: List[Int] = []
+    let mut at: List[Int] = []
+    let mut i = 0
+    while i < b.len() {
+        let c = b[i]
+        let n = if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        let get = |k: Int| if i + k < b.len() { b[i + k] & 63 } else { 0 }
+        at.push(i)
+        chars.push(if n == 1 { c } else if n == 2 { (c & 31) << 6 | get(1) } else if n == 3 { (c & 15) << 12 | get(1) << 6 | get(2) } else { (c & 7) << 18 | get(1) << 12 | get(2) << 6 | get(3) })
+        i = i + n
+    }
+    at.push(b.len())
+    Text { s, b, chars, at, n: chars.len(), table: cats.cats() }
+}
+
+pub fn part(self: Text, a: Int, b: Int) -> Str {
+    if self.at.is_empty() { self.s.slice(a, b) } else { self.s.slice(self.at[a], self.at[b]) }
+}
+
+fn at(t: Text, i: Int) -> Int {
+    if t.at.is_empty() { t.b[i] } else { t.chars[i] }
+}
+
+struct Run {
+    caps: List[Int],
+    // places to go back to: a step and a place, or minus a slot less one and
+    // what was in it
+    back: List[Int],
+    seen: List[Int],
+    steps: Int,
+    from: Int,
+    start: Int,
+    deep: Int,
+}
+
+fn word(t: Text, i: Int) -> Bool {
+    if i < 0 || i >= t.n { return false }
+    let c = at(t, i)
+    if c < 128 { return c == 95 || c >= 48 && c <= 57 || c | 32 >= 97 && c | 32 <= 122 }
+    let k = t.table.of(c)
+    k <= 11
+}
+
+fn holds(k: Int, t: Text, i: Int, from: Int) -> Bool {
+    match k {
+        0 => i == 0,
+        1 => i == 0 || at(t, i - 1) == 10,
+        2 => i == t.n || i == t.n - 1 && at(t, i) == 10,
+        3 => i == t.n || at(t, i) == 10,
+        4 => i == t.n,
+        5 => word(t, i - 1) != word(t, i),
+        6 => word(t, i - 1) == word(t, i),
+        _ => i == from,
+    }
+}
+
+// Runs from the step `pc` at the place `i` to the step `stop`; the place it
+// got to, -1 when it fails. What it captured is in `m.caps`.
+fn go(r: Regex, t: Text, mut m: Run, pc: Int, i: Int, stop: Int) -> Int {
+    let base = m.back.len()
+    let top = m.deep == 0
+    let mut pc = pc
+    let mut i = i
+    let mut best = -1
+    let mut kept: List[Int] = []
+    while true {
+        let mut ok = true
+        if pc == stop {
+            if !(top && r.longest) { return i }
+            if i > best {
+                best = i
+                kept = m.caps
+            }
+            ok = false
+        }
+        if ok {
+            match r.op[pc] {
+                1 => {
+                    ok = i < t.n && at(t, i) == r.a[pc]
+                    pc = pc + 1
+                    i = i + 1
+                },
+                2 => {
+                    ok = i < t.n && has(r.sets[r.a[pc]], at(t, i), t.table)
+                    pc = pc + 1
+                    i = i + 1
+                },
+                3 => {
+                    m.steps = m.steps + 1
+                    if top && r.simple && m.steps > 2000 {
+                        let k = pc * (t.n + 1) + i
+                        if m.seen.is_empty() { m.seen = filled(r.op.len() * (t.n + 1) / 64 + 1, 0) }
+                        if m.seen[k >> 6] >> (k & 63) & 1 == 1 { ok = false } else { m.seen[k >> 6] = m.seen[k >> 6] | 1 << (k & 63) }
+                    }
+                    if ok {
+                        m.back.push(r.b[pc])
+                        m.back.push(i)
+                        pc = r.a[pc]
+                    }
+                },
+                4 => { pc = r.a[pc] },
+                5 => {
+                    let s = r.a[pc]
+                    m.back.push(-1 - s)
+                    m.back.push(m.caps[s])
+                    m.caps[s] = i
+                    pc = pc + 1
+                },
+                6 => {
+                    ok = holds(r.a[pc], t, i, m.from)
+                    pc = pc + 1
+                },
+                7 => {
+                    let k = r.a[pc]
+                    let end = r.b[pc]
+                    let q = look(r, t, mut m, k, pc + 1, i, end)
+                    ok = if k == 1 || k == 3 { q < 0 } else { q >= 0 }
+                    if k == 4 { i = q }
+                    pc = end + 1
+                },
+                8 => {
+                    let (a, b) = (m.caps[r.a[pc] * 2], m.caps[r.a[pc] * 2 + 1])
+                    let last = r.b[pc] & 2 != 0
+                    if a < 0 || b < a { ok = !last } else {
+                        let n = b - a
+                        ok = i + n <= t.n
+                        let mut k = 0
+                        while ok && k < n {
+                            let (x, y) = (at(t, a + k), at(t, i + k))
+                            if x != y && !(r.b[pc] & 1 == 1 && cased(x, false) == cased(y, false)) { ok = false }
+                            k = k + 1
+                        }
+                        i = i + n
+                        // past the other groups of the name
+                        while r.b[pc] & 2 == 0 { pc = pc + 1 }
+                    }
+                    pc = pc + 1
+                },
+                9 => {
+                    let mut s = 0
+                    while !(r.op[s] == 5 && r.a[s] == r.a[pc] * 2) && r.op[s] != 0 { s = s + 1 }
+                    let mut e = s
+                    while !(r.op[e] == 5 && r.a[e] == r.a[pc] * 2 + 1) && e < r.op.len() - 1 { e = e + 1 }
+                    if m.deep > 2000 { ok = false } else {
+                        let q = look(r, t, mut m, 4, s + 1, i, e)
+                        ok = q >= 0
+                        i = q
+                    }
+                    pc = pc + 1
+                },
+                10 => {
+                    pc = if m.caps[r.a[pc]] == i { r.b[pc] } else { pc + 1 }
+                },
+                11 => {
+                    m.start = i
+                    pc = pc + 1
+                },
+                _ => { ok = false },
+            }
+        }
+        if ok { continue }
+        // back to the last place with another way
+        while true {
+            if m.back.len() == base {
+                if best >= 0 { m.caps = kept }
+                return best
+            }
+            i = m.back.pop() ?? 0
+            pc = m.back.pop() ?? 0
+            if pc >= 0 { break }
+            m.caps[-1 - pc] = i
+        }
+    }
+    -1
+}
+
+// What is looked at on its own: ahead, behind or an atomic group.
+fn look(r: Regex, t: Text, mut m: Run, kind: Int, pc: Int, i: Int, stop: Int) -> Int {
+    let base = m.back.len()
+    let before = m.caps
+    m.deep = m.deep + 1
+    let mut q = -1
+    if kind == 2 || kind == 3 {
+        let mut from = i
+        while from >= 0 && q < 0 {
+            // it has to end just here: a way that ends elsewhere fails
+            q = ends_at(r, t, mut m, pc, from, stop, i)
+            from = from - 1
+        }
+    } else { q = go(r, t, mut m, pc, i, stop) }
+    m.deep = m.deep - 1
+    m.back.truncate(base)
+    if q < 0 || kind == 1 || kind == 3 { m.caps = before } else {
+        // what it captured goes if this way fails later
+        for s in 0..<before.len() {
+            if before[s] != m.caps[s] {
+                m.back.push(-1 - s)
+                m.back.push(before[s])
+            }
+        }
+    }
+    q
+}
+
+fn ends_at(r: Regex, t: Text, mut m: Run, pc: Int, from: Int, stop: Int, i: Int) -> Int {
+    let base = m.back.len()
+    let mut q = go(r, t, mut m, pc, from, stop)
+    while q >= 0 && q != i {
+        // take the next way
+        let mut found = false
+        while m.back.len() > base {
+            let p = m.back.pop() ?? 0
+            let s = m.back.pop() ?? 0
+            if s >= 0 {
+                q = resume(r, t, mut m, s, p, stop, base)
+                found = true
+                break
+            }
+            m.caps[-1 - s] = p
+        }
+        if !found { return -1 }
+    }
+    q
+}
+
+fn resume(r: Regex, t: Text, mut m: Run, pc: Int, i: Int, stop: Int, base: Int) -> Int {
+    let q = go(r, t, mut m, pc, i, stop)
+    if q >= 0 { return q }
+    while m.back.len() > base {
+        let p = m.back.pop() ?? 0
+        let s = m.back.pop() ?? 0
+        if s >= 0 {
+            let q = go(r, t, mut m, s, p, stop)
+            if q >= 0 { return q }
+        } else { m.caps[-1 - s] = p }
+    }
+    -1
+}
+
+// The first match from the place `from` on: where it and each group starts
+// and ends, -1 for a group that has no part in it.
+pub fn find(self: Regex, t: Text, from: Int) -> Option[List[Int]] {
+    let mut m = Run { caps: filled(self.slots, -1), back: [], seen: [], steps: 0, from, start: -1, deep: 0 }
+    let mut i = from
+    let end = self.op.len() - 1
+    while i <= t.n {
+        if let Some(s) = self.first {
+            while i < t.n {
+                let c = at(t, i)
+                if if c < 128 { low(s, c) } else { !s.ranges.is_empty() } { break }
+                i = i + 1
+            }
+            if i >= t.n { return None }
+        }
+        m.start = i
+        let q = go(self, t, mut m, 0, i, end)
+        if q >= 0 && !(self.skip && q == m.start) {
+            m.caps[0] = m.start
+            m.caps[1] = q
+            return Some(m.caps.take(self.names.len() * 2 + 2))
+        }
+        if q >= 0 {
+            m.back = []
+            m.caps = filled(self.slots, -1)
+            m.seen = []
+        }
+        i = i + 1
+    }
+    None
+}
+
+test "matching" {
+    for (re, flags, s, want) in [("a+b", "", "xaab", "aab"), ("(?<=x)a(?!z)", "", "aza xay", "a"), ("(a*)*c", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"), ("a|ab", "l", "ab", "ab"), ("(?i)É", "", "aé", "é"), ("(a)\\1", "", "baa", "aa"), ("[^a-c]+?d", "", "abxyd", "xyd"), ("a++a", "", "aaa", "-"), ("(?<p>\\((?:[^()]|\\g<p>)*\\))", "", "x((a)b)", "((a)b)"), ("(?<!foo)bar", "", "foobar xbar", "bar"), ("\\w+", "", "- héé", "héé"), ("(?<=a|bc)b", "", "bcb", "b")] {
+        let r = match compile(re, flags) {
+            Ok(r) => r,
+            Err(e) => panic("{re}: {e}"),
+        }
+        let t = text_of(s)
+        assert_eq(match r.find(t, 0) {
+            Some(c) => t.part(c[0], c[1]),
+            None => "-",
+        }, want)
+    }
+    for (re, e) in [("(", "end pattern with unmatched parenthesis"), ("a)", "unmatched close parenthesis"), ("[", "premature end of char-class"), ("*", "target of repeat operator is not specified")] {
+        match compile(re, "") {
+            Err(got) => assert_eq(got, "Regex failure: " + e),
+            Ok(_) => panic(re),
+        }
+    }
+}
+
+fn filled(n: Int, x: Int) -> List[Int] {
+    let mut xs: List[Int] = []
+    for _ in 0..<n { xs.push(x) }
+    xs
+}
