@@ -33,12 +33,17 @@ fn find(self: Loader, path: Str, meta: value.V, dir: Str, kind: Str) -> Result[(
         if let Str(s) = d { dirs.push(join(dir, s)) }
     }
     let last = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    let mut denied = false
     for d in dirs + self.dirs {
         for p in [join(d, path) + kind, join(d, path) + "/" + last + kind] {
-            if let Ok(text) = self.fs.read(p) { return Ok((p, text)) }
+            match self.fs.read(p) {
+                Ok(text) => { return Ok((p, text)) },
+                Err(Denied(_)) => { denied = true },
+                Err(_) => {},
+            }
         }
     }
-    Err("module not found: {path}")
+    Err(if denied { "cannot read module {path}: this limq reads only the files its command line names (see README.md, Modules)" } else { "module not found: {path}" })
 }
 
 pub fn code(self: Loader, path: Str, meta: value.V, dir: Str) -> Result[(Str, Str), Str] { self.find(path, meta, dir, ".jq") }

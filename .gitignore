@@ -3,3 +3,4 @@
 /tools/
 /bench/data/
 __pycache__/
+/dist/

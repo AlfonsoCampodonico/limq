@@ -234,6 +234,54 @@ fn go(p: plan.Program, v: value.V, mut m: run.Machine, err: Stderr) {
     }
 }
 
+fn version() -> Str { "0.1.0" }
+
+fn usage() -> Str {
+    """
+    limq {version()}: jq's filter language over JSON and YAML
+
+    usage: limq [OPTIONS] FILTER [FILE...]
+           limq [OPTIONS] -f FILTERFILE [FILE...]
+
+      limq '.items[].metadata.name' pods.json
+      limq -p yaml '.spec.replicas = 5' deploy.yaml
+      kubectl get pods -o json | limq -r '.items[].metadata.name'
+
+    Input and output
+      -p json|yaml           what the input is (json)
+      -o json|yaml           what to write (the same as the input)
+      -r, --raw-output       write strings without quotes
+      -j, --join-output      -r, and no line end after each value
+      --raw-output0          -r, and a zero byte after each value
+      -c, --compact-output   one line a value
+      -I N, --indent N       indent by N spaces (2)
+      --tab                  indent by tabs
+      -S, --sort-keys        write the keys of objects in order
+      -a, --ascii-output     write \\uXXXX for characters outside ASCII
+      -s, --slurp            read all input into one array
+      -n, --null-input       read no input; `input` and `inputs` still do
+      -R, --raw-input        each line of the input is a string
+      --stream, --seq        as in jq
+
+    Values for the filter
+      --arg NAME TEXT        $NAME is a string
+      --argjson NAME JSON    $NAME is a JSON value
+      --slurpfile NAME FILE  $NAME is an array of the values in a file
+      --rawfile NAME FILE    $NAME is the text of a file
+      --args, --jsonargs     what follows the filter is $ARGS.positional
+
+    Others
+      -e, --exit-status      exit with 1 when the last value is false or null
+      -f, --from-file        the filter is in a file
+      -L DIR                 look for modules in DIR
+      -V, --version          print the version
+      -h, --help             print this
+
+    The filter language: https://jqlang.org/manual
+
+    """
+}
+
 fn main(root: Root) -> Int {
     let o = match options(root.args(), root.fs) {
         Ok(o) => o,
@@ -243,11 +291,11 @@ fn main(root: Root) -> Int {
         },
     }
     if o.version {
-        root.stdout.print("limq 0.1")
+        root.stdout.print("limq {version()}")
         return 0
     }
     if o.help {
-        root.stdout.print("usage: limq [-rjcnsRSae] [-p json|yaml] [-o json|yaml] [-I N] [--arg NAME VALUE] [--argjson NAME JSON] [-L DIR] FILTER [FILE...]")
+        root.stdout.write(usage())
         return 0
     }
     let mut o = o

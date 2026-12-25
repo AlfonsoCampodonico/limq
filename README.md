@@ -3,16 +3,37 @@
 jq's filter language over JSON and YAML, in one program written in [Limen](https://limen-lang.org).
 
 ```console
-$ limen build main.lmn -o limq --grant fs=args:ro --grant 'env=*'
-$ ./limq '.items[].metadata.name' pods.json
-$ ./limq -p yaml '.spec.replicas = 5' deploy.yaml
+$ limq '.items[].metadata.name' pods.json
+$ limq -p yaml '.spec.replicas = 5' deploy.yaml
+$ kubectl get pods -o json | limq -r '.items[].metadata.name'
 ```
 
-The grants are part of the program: `fs=args:ro` lets it read the files named on its command line and nothing else, and `env=*` is for `$ENV.NAME`. `limen caps limq` lists them.
+It can read the files you name on its command line and its environment variables (for `$ENV.NAME`). It cannot write files or use the network. Limen checks this in the program, and the operating system's sandbox backs it up where there is one (macOS, and Linux 5.13 or later).
 
-`limen build --grant` needs a Limen newer than 0.9.20. With 0.9.20 or older, build without it and give the grants on each run, before `--`: `./limq --grant fs=.:ro -- '.items[].metadata.name' pods.json`.
+## Install
 
-Modules (`-L DIR`, `import`) are files that the command line does not name. To use them, build with `--grant fs=.:ro`, which grants the files below the directory it runs in.
+Homebrew, on macOS (Apple silicon) and Linux:
+
+```sh
+brew install alfonsocampodonico/limen/limq
+```
+
+Debian 12+ and Ubuntu 22.04+, from Limen's apt repository:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://alfonsocampodonico.github.io/limen-apt/limen.gpg | sudo tee /etc/apt/keyrings/limen.gpg >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/limen.gpg] https://alfonsocampodonico.github.io/limen-apt stable main" | sudo tee /etc/apt/sources.list.d/limen.list
+sudo apt update && sudo apt install limq
+```
+
+Or take the file for your system from the [releases](https://github.com/AlfonsoCampodonico/limq/releases). The Linux ones are one static file that needs nothing else, so they also run on Alpine and in an empty container image:
+
+```dockerfile
+FROM scratch
+COPY limq /limq
+ENTRYPOINT ["/limq"]
+```
 
 ## What it does
 
@@ -39,6 +60,8 @@ The YAML times of `limq` depend on the machine: the day before, on the same kind
 
 ## What is missing
 
+- Modules in the released programs (see below).
+- Editing a file in place (`yq -i`): `limq` writes to standard output only.
 - `$ENV` and `env` give one variable by name, but not all of them as an object.
 - Bessel functions, and Unicode scripts such as `\p{Greek}` in regular expressions.
 - Input that is not JSON ends with exit code 2 (jq: 5), and errors do not name the file and line they came from.
@@ -57,6 +80,20 @@ JSON is checked in one pass into a tape of numbers that says where each value st
 | `dates.lmn`, `maths.lmn`, `rx.lmn`, `cats.lmn` | dates, maths, regular expressions, Unicode categories |
 | `feed.lmn`, `edit.lmn` | reading files a piece at a time, and changing YAML text |
 
+## Building it
+
+```console
+$ limen build main.lmn -o limq --grant fs=args:ro --grant 'env=*'
+```
+
+The grants become part of the program: `fs=args:ro` lets it read the files named on its command line, and `env=*` is for `$ENV.NAME`. `limen caps limq` lists them. `limen build --grant` needs a Limen newer than 0.9.20. With 0.9.20, build without it and give the grants on each run, before `--`: `./limq --grant fs=.:ro -- '.items[].metadata.name' pods.json`.
+
+### Modules
+
+The files of modules (`-L DIR`, `import`, `include`) are not named on the command line, so the released `limq` cannot read them. To use modules, build it with `--grant fs=.:ro`, which grants the files below the directory it runs in.
+
+`dev/release.sh` builds the released files.
+
 ## Tests
 
 `limen test` runs the unit tests. The others compare with the reference programs, which go in `tools/` as `jq`, `jaq`, `gojq` and `yq`:
@@ -69,3 +106,7 @@ $ python3 bench/gen.py               # makes the files, about 300 MB (needs PyYA
 $ python3 bench/same.py              # the same output as jq and yq?
 $ python3 bench/bench.py
 ```
+
+## Licence
+
+[MIT](LICENSE). Parts of it come from jq, mimalloc, musl and Unicode: [THIRD-PARTY.txt](THIRD-PARTY.txt).
