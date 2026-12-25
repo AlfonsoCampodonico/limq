@@ -108,6 +108,12 @@ fn piece() -> Int { 1048576 }
 fn read(mut self: Feed, n: Int) -> Bytes {
     let got = match self.name {
         None => self.stdin.read(n),
+        // a pipe, as in `limq . <(command)`, has no places to read at
+        Some(f) if self.at == 0 && self.piped(f) => {
+            let b = self.all().to_bytes()
+            self.at = b.len()
+            return b
+        },
         Some(f) => match self.fs.read_at(f, self.at, n.min(67108864)) {
             Ok(b) => b,
             Err(e) => {
@@ -120,6 +126,13 @@ fn read(mut self: Feed, n: Int) -> Bytes {
     self.at = self.at + got.len()
     if got.len() < n.min(67108864) { self.over = true }
     got
+}
+
+fn piped(self: Feed, f: Str) -> Bool {
+    match self.fs.info(f) {
+        Ok(i) => !i.is_file && !i.is_dir,
+        Err(_) => false,
+    }
 }
 
 // The whole of the file or the input.

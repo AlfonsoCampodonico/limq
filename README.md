@@ -3,12 +3,16 @@
 jq's filter language over JSON and YAML, in one program written in [Limen](https://limen-lang.org).
 
 ```console
-$ limen build main.lmn -o limq
-$ ./limq --grant fs=.:ro -- '.items[].metadata.name' pods.json
-$ ./limq --grant fs=.:ro -- -p yaml '.spec.replicas = 5' deploy.yaml
+$ limen build main.lmn -o limq --grant fs=args:ro --grant 'env=*'
+$ ./limq '.items[].metadata.name' pods.json
+$ ./limq -p yaml '.spec.replicas = 5' deploy.yaml
 ```
 
-What comes before `--` is for Limen: `--grant fs=.:ro` lets the program read the files below this directory and nothing else. Reading from a pipe needs no grant. `$ENV.NAME` needs `--grant env=NAME`.
+The grants are part of the program: `fs=args:ro` lets it read the files named on its command line and nothing else, and `env=*` is for `$ENV.NAME`. `limen caps limq` lists them.
+
+`limen build --grant` needs a Limen newer than 0.9.20. With 0.9.20 or older, build without it and give the grants on each run, before `--`: `./limq --grant fs=.:ro -- '.items[].metadata.name' pods.json`.
+
+Modules (`-L DIR`, `import`) are files that the command line does not name. To use them, build with `--grant fs=.:ro`, which grants the files below the directory it runs in.
 
 ## What it does
 
@@ -58,7 +62,8 @@ JSON is checked in one pass into a tape of numbers that says where each value st
 `limen test` runs the unit tests. The others compare with the reference programs, which go in `tools/` as `jq`, `jaq`, `gojq` and `yq`:
 
 ```console
-$ cd test && PAGER=less python3 suite.py ../limq JQ_SOURCE/tests/jq.test
+$ limen build main.lmn -o limq-modules --grant fs=.:ro --grant 'env=*'
+$ (cd test && PAGER=less python3 suite.py ../limq-modules JQ_SOURCE/tests/jq.test)
 $ python3 test/yaml_edits.py 1       # random edits of random YAML
 $ python3 bench/gen.py               # makes the files, about 300 MB (needs PyYAML)
 $ python3 bench/same.py              # the same output as jq and yq?

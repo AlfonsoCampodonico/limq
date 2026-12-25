@@ -4,7 +4,7 @@ import random,subprocess,json,sys,os
 r=random.Random(int(sys.argv[1]) if len(sys.argv)>1 else 1)
 Y=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+'/limq'; os.makedirs('/dev/shm/yf'+sys.argv[1],exist_ok=True); os.chdir('/dev/shm/yf'+sys.argv[1])
 def limq(a,f): 
-    p=subprocess.run([Y,'--grant','fs=.','--',*a,f],capture_output=True,text=True); return p.returncode,p.stdout,p.stderr
+    p=subprocess.run([Y,*a,f],capture_output=True,text=True); return p.returncode,p.stdout,p.stderr
 c=[0]
 def com():
     c[0]+=1; return f'# c{c[0]}'

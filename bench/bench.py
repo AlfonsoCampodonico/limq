@@ -3,7 +3,6 @@ import os,sys,time,resource,subprocess
 D="data/"; R=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); H=R+"/"; os.chdir(R+"/bench")
 T={"jq":"tools/jq","jaq":"tools/jaq","gojq":"tools/gojq","yq":"tools/yq","limen":"limq"}
 J=["limen","jq","jaq","gojq"]
-def L(*a): return ["--grant","fs=.:ro","--",*a]
 C={
  "startup":(J,["-r",".metadata.name"],"pod.json"),
  "identity-c":(J,["-c","."],"pods.min.json"),
@@ -29,7 +28,7 @@ def run(tool,args,f):
     if tool=="limen":
         extra=os.environ.get("LIMQARGS","").split()
         if f and f.endswith("yaml"): args=["-p","yaml",*args]
-        a+=["--grant","fs=.:ro","--",*extra,*args]
+        a+=[*extra,*args]
     elif f and f.endswith("yaml") and tool!="yq":
         a+=["--from","yaml"] if tool=="jaq" else ["--yaml-input"]
         a+=["-c" if x=="-o=json" else x for x in args if x!="-I=0"]

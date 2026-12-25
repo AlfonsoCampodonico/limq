@@ -21,7 +21,7 @@ def norm(x):
     return x
 def go(c):
     k,prog,inp,out,n=c
-    a=[tool,'--grant','fs=.:ro','--grant','env=*','--','-L','modules'] if os.path.basename(tool)=='limq' else [tool,'-L','modules']
+    a=[tool,'-L','modules']
     try: r=subprocess.run(a+['-c',' '+prog if prog[0]=='-' else prog],input=(inp or 'null').encode('utf-8','surrogateescape'),capture_output=True,timeout=10)
     except subprocess.TimeoutExpired: return c,False,'TIMEOUT'
     if k=='fail': return c,r.returncode==3,r.stdout.decode('utf-8','replace')[:200]
