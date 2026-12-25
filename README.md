@@ -22,20 +22,20 @@ Modules (`-L DIR`, `import`) are files that the command line does not name. To u
 
 ## How fast it is
 
-Milliseconds on a 4-core Linux machine, 2026-12-24, best of 3:
+Milliseconds on a 4-core Linux machine, 2026-12-25, best of 5:
 
 | | limq | jq 1.8.1 | jaq 3.2.0 | gojq 0.12.17 |
 |---|---|---|---|---|
-| `-c .`, 51 MB | 203 | 1840 | 2587 | 1654 |
-| `-r .items[].metadata.name`, 153 MB | 278 | 2142 | 905 | 2213 |
-| `add`, a million numbers | 259 | 1066 | 462 | 595 |
+| `-c .`, 51 MB | 190 | 1795 | 2899 | 1454 |
+| `-r .items[].metadata.name`, 153 MB | 284 | 2127 | 904 | 1901 |
+| `add`, a million numbers | 234 | 1088 | 487 | 513 |
 
 | | limq | yq 4.55.1 | jaq | gojq |
 |---|---|---|---|---|
-| one field of 5,000 YAML documents | 314 | 954 | 269 | 1043 |
-| the same documents as JSON | 403 | 1977 | 527 | 1144 |
+| one field of 5,000 YAML documents | 166 | 816 | 264 | 915 |
+| the same documents as JSON | 202 | 1697 | 566 | 995 |
 
-More cases, and memory, are in [bench/results.md](bench/results.md).
+The YAML times of `limq` depend on the machine: the day before, on the same kind of machine, the first YAML row was 302 ms, behind jaq's 274. More cases, and memory, are in [bench/results.md](bench/results.md).
 
 ## What is missing
 

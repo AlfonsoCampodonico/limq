@@ -64,3 +64,40 @@ yedit   .spec.replicas = 7 on deps.yaml   limen 558ms/27M  yq 1974ms/18M
 yident  .   on deps.yaml                  limen 357ms/41M  yq 1894ms/41M
 paths   [paths]|length on pods.min.json   limen 1976ms/1264M  (jaq 2717ms/1022M, jq 4643ms/1074M earlier the same evening)
 ```
+
+## 2026-12-25: Limen 0.9.20 against jaq 3.2.0
+
+Best of 7 runs (56 for startup), tools taking turns, milliseconds. The limq source is the same in all three columns; "main" is limen-lang b9c9510, with the grants built in.
+
+| case | limq, Limen 0.9.20 | limq, main | limq, Limen 0.9.18 | jaq |
+|---|---|---|---|---|
+| startup | 1.5 | 1.5 | 1.5 | 2.1 |
+| identity-c | 189.1 | 184.3 | 183.3 | 2847.3 |
+| pretty | 322.5 | 331.0 | 327.2 | 4158.4 |
+| names | 282.1 | 280.0 | 279.0 | 895.1 |
+| select | 291.7 | 288.0 | 286.1 | 943.0 |
+| restarts | 310.3 | 308.1 | 303.2 | 1130.7 |
+| group | 287.9 | 287.1 | 286.8 | 972.8 |
+| edit | 413.2 | 415.7 | 409.6 | 2964.7 |
+| ndjson-field | 372.1 | 372.2 | 368.6 | 1663.4 |
+| ndjson-select | 429.6 | 424.3 | 426.8 | 1956.2 |
+| sum | 243.9 | 237.3 | 239.0 | 491.4 |
+| loop | 322.4 | 320.5 | 345.3 | 715.9 |
+| fib | 54.9 | 54.5 | 54.7 | 165.9 |
+| yaml-startup | 1.7 | 1.6 | 1.6 | 2.5 |
+| yaml-to-json | 204.7 | 199.6 | 201.9 | 565.2 |
+
+The compiler makes no difference beyond noise. The output is the same as jaq's in every row.
+
+By default limq answers YAML with YAML, and jaq with JSON. Both writing JSON (`-p yaml -o json -c`, the same bytes), Limen 0.9.20, best of 9:
+
+| filter | file | limq | jaq |
+|---|---|---|---|
+| `.metadata.name` | deps.yaml | 153 | 264 |
+| `.spec.template.spec.containers[].image` | deps.yaml | 158 | 276 |
+| yaml-one-doc | pods.yaml | 371 | 373 |
+| `.spec.replicas = 7` | deps.yaml | 200 | 573 |
+
+Writing YAML, limq takes 162, 166, 386 and 430 ms and jaq 263, 275, 367 and 666; in the last one limq keeps the comments and jaq does not.
+
+The YAML reads were 302 to 313 ms on 2026-12-24, behind jaq. That is the machine and not the program: the very binary of that evening takes 169 ms today, while jaq's time did not change.
